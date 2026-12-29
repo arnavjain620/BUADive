@@ -180,6 +180,7 @@ impl LocalReflexClient {
             *guard = None;
         }
 
+        crate::local_server::stop_left_over(&exe, &model_path).await;
         let port = pick_free_loopback_port()?;
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 8))
@@ -216,6 +217,7 @@ impl LocalReflexClient {
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {}", exe.display()))?;
+        crate::local_server::stop_at_exit(child.id());
         *guard = Some(RunningReflexServer {
             child,
             port,
