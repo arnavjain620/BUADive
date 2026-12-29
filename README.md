@@ -5,7 +5,7 @@ This branch starts from [BUA Dive v5.0.0](https://github.com/AliSharjeell/BUADiv
 ### Using the notch
 
 - Drag the background to reposition the notch, including on another display. It snaps near the edges and remembers the display and location after a restart. Option-click the background to resume automatic placement on the display with your pointer.
-- Click the keyboard icon or press **Option + Shift + T**. Submit with Return or the arrow button. Escape or clicking away discards the draft. The command enters the existing agent session once, after submission. You can leave the microphone muted.
+- Click the keyboard icon or press **Option + Shift + T**. Submit with Return or the arrow button. The field wraps and grows as you type, and Shift + Return adds a line. Escape or clicking away discards the draft. The command enters the existing agent session once, after submission. You can leave the microphone muted.
 - Click the rest of the idle notch to toggle the mic. Right-click to change the display mode. The default mic shortcut remains **Option + Shift + Space**.
 - Quit the original app before running Personal to avoid shortcut conflicts. The app bundle and configuration file are separate. Local voice packs, traces and other data under the existing application support folder may be shared.
 
@@ -18,7 +18,7 @@ The built-in Parakeet Ultra option uses GGUF. Choose the separate MLX controls t
 3. If OsmoDive's speech environment is installed, the app can use its Python at `~/Library/Application Support/Dive/speech/bin/python` without modifying it. Otherwise run `sh scripts/setup-mlx.sh` in your checkout using uv or Python 3.12. This installs the Python dependencies into a separate environment under `BUADive-Computer/mlx`, which takes precedence. Select **Reload Parakeet v2** afterward.
 4. Speak a short command and check the timeline. If the environment or model fails to load, check the message in Voice, select another model to switch back, or use the keyboard. Transcription runs locally. As with the original app, the active provider may receive commands and relevant screen context.
 
-The helper keeps the model in memory until idle unload, model switch or exit. It streams audio in 480 ms blocks, then decodes the whole utterance once for the final text. The block size is not a measured latency. To compare backends without sending a command to the agent, supply the same short PCM16 WAV to each test:
+The helper keeps the model in memory until idle unload, model switch or exit. While you speak it decodes everything heard so far about every half second, then once more for the final text. If the helper stalls or macOS closes it, the app starts it again and keeps the words already spoken. To compare backends without sending a command to the agent, supply the same short PCM16 WAV to each test:
 
 ```sh
 app="/Applications/BUA Dive Personal.app/Contents/MacOS/buadive"
@@ -36,7 +36,7 @@ cargo test --locked -p buadive-app -p buadive-voice
 sh scripts/package-mac.sh
 ```
 
-The workflow tests the shared code on Linux and the Mac app on Apple Silicon. A GitHub rerun uses an Intel Mac to run host tests and cross-compile for Apple Silicon. Both paths verify the arm64 architecture and upload an ad hoc signed DMG. No Developer ID or notarization is included. The tests cover the protocol and model discovery with fixtures. Real transcription, microphone quality, app focus, shortcut conflicts and multiple monitors need a physical Mac.
+The workflow tests the shared code on Linux and the Mac code on an Intel Mac, and cross-compiles the app for Apple Silicon. It verifies the arm64 architecture and uploads an ad hoc signed DMG. Parakeet MLX code only runs on Apple Silicon, so its test programs are uploaded as `tests-macOS-arm64` to run on such a Mac. No Developer ID or notarization is included. The tests cover the protocol and model discovery with fixtures. Real transcription, microphone quality, app focus, shortcut conflicts and multiple monitors need a physical Mac.
 
 ---
 

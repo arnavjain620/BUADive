@@ -2589,7 +2589,7 @@ impl AgentHarness {
                 && pending_images.is_empty()
                 && !continuous_mode
                 && pinned_hwnd.is_none()
-                && !crate::reflex_guard::is_resting()
+                && !crate::reflex_guard::is_resting(last_snap.as_ref())
                 && buadive_providers::discover_local_reflex().is_ready()
             {
                 if let Some(ref snap) = last_snap {
@@ -2688,6 +2688,9 @@ impl AgentHarness {
                                 first
                             };
 
+                            if !used_vision_mode {
+                                crate::reflex_guard::note_reflex(reflex_res.is_ok());
+                            }
                             match reflex_res {
                                 Ok(Ok(reply)) => {
                                     let validation = if let Some(rect) = vision_target_rect {
@@ -2873,7 +2876,6 @@ impl AgentHarness {
                                     tracing::debug!("Local Reflex unavailable ({e:#}); routing directly to Cloud LLM");
                                 }
                                 Err(_) => {
-                                    crate::reflex_guard::rest();
                                     self.traces.push_event(
                                         &run_id,
                                         TraceEvent::new(
@@ -6210,7 +6212,7 @@ fn capture_visual_verify_frame(
         max_y,
     );
     let detail = format!(
-        "Captured 360p verify frame ({}x{}, {}KB) — pass {}/{}",
+        "Captured verify frame ({}x{}, {}KB) — pass {}/{}",
         shot.img_width, shot.img_height, kb, pass, max_passes
     );
     Some((

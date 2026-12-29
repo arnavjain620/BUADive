@@ -16,22 +16,37 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long the local model is left out after it was too slow. A busy Mac stays busy for a while, and
-/// every timeout adds about a second to a command.
-const REST: Duration = Duration::from_secs(300);
-static SLOW_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long the local text reflex is left out after it was too slow twice in a row. A busy Mac stays
+/// busy for a while, and every timeout adds about a second to a command. One slow answer is normal
+/// while the model loads. Dive-Vision's own pixel grounding is never left out.
+const REST: Duration = Duration::from_secs(120);
+static PACE: Mutex<Pace> = Mutex::new(Pace { slow: 0, last: None });
 
-/// Call when the local model did not answer in time.
-pub fn rest() {
-    *SLOW_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+struct Pace {
+    /// Timeouts since the last answer.
+    slow: u32,
+    last: Option<Instant>,
 }
 
-pub fn is_resting() -> bool {
-    rests_at(*SLOW_AT.lock().unwrap_or_else(|e| e.into_inner()), Instant::now())
+impl Pace {
+    fn note(&mut self, answered: bool, now: Instant) {
+        (self.slow, self.last) = if answered { (0, None) } else { (self.slow + 1, Some(now)) };
+    }
+
+    fn rests(&self, now: Instant) -> bool {
+        self.slow >= 2 && self.last.is_some_and(|at| now.saturating_duration_since(at) < REST)
+    }
 }
 
-fn rests_at(slow_at: Option<Instant>, now: Instant) -> bool {
-    slow_at.is_some_and(|at| now.saturating_duration_since(at) < REST)
+/// Call after each text reflex with whether it answered in time.
+pub fn note_reflex(answered: bool) {
+    PACE.lock().unwrap_or_else(|e| e.into_inner()).note(answered, Instant::now());
+}
+
+/// Whether to go straight to the cloud model. Never for a window that only Dive-Vision can read.
+pub fn is_resting(snap: Option<&UiSnapshot>) -> bool {
+    PACE.lock().unwrap_or_else(|e| e.into_inner()).rests(Instant::now())
+        && !(snap.is_some_and(is_uia_blind_window) && buadive_providers::discover_dive_vision().has_vision())
 }
 
 const INTERACTIVE_ROLES: &[&str] = &[
@@ -799,9 +814,19 @@ mod tests {
     #[test]
     fn a_slow_local_model_is_left_out_for_a_while_and_then_tried_again() {
         let now = Instant::now();
-        assert!(!rests_at(None, now));
-        assert!(rests_at(Some(now), now + REST / 2));
-        assert!(!rests_at(Some(now), now + REST));
+        let mut pace = Pace { slow: 0, last: None };
+        assert!(!pace.rests(now));
+        // The first command after a start waits for the model to load.
+        pace.note(false, now);
+        assert!(!pace.rests(now));
+        pace.note(true, now);
+        pace.note(false, now);
+        assert!(!pace.rests(now));
+        pace.note(false, now);
+        assert!(pace.rests(now + REST / 2));
+        assert!(!pace.rests(now + REST));
+        pace.note(true, now + REST);
+        assert!(!pace.rests(now + REST));
     }
     use buadive_providers::parse_reflex_ril;
     use buadive_uia::{BrowserTab, Rect, WindowInfo};
