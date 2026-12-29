@@ -36,7 +36,7 @@ cargo test --locked -p buadive-app -p buadive-voice
 sh scripts/package-mac.sh
 ```
 
-The workflow runs host tests on an Intel Mac, compiles for Apple Silicon, verifies the arm64 architecture, and uploads an ad hoc signed DMG. No Developer ID or notarization is included. The tests cover the protocol and model discovery with fixtures. Real transcription, microphone quality, app focus, shortcut conflicts and multiple monitors need a physical Mac.
+The workflow tests the shared code on Linux and the Mac app on Apple Silicon. A GitHub rerun uses an Intel Mac to run host tests and cross-compile for Apple Silicon. Both paths verify the arm64 architecture and upload an ad hoc signed DMG. No Developer ID or notarization is included. The tests cover the protocol and model discovery with fixtures. Real transcription, microphone quality, app focus, shortcut conflicts and multiple monitors need a physical Mac.
 
 ---
 

@@ -8,38 +8,36 @@ concurrency:
   group: mac-personal-v5
   cancel-in-progress: true
 jobs:
-  test:
-    runs-on: macos-15-intel
-    timeout-minutes: 75
+  shared:
+    name: Shared speech and app tests
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
     env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/debug
-          key: personal-test-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: |
-            personal-test-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            personal-test-v5-
+      - name: Install Linux build and fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxtst6 libx11-dev \
+            python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core \
+            dbus-x11 xvfb xauth wmctrl
       - name: Check speech protocol
         run: python3 -m unittest discover -s crates/buadive-voice/tests -p 'test_*.py' -v
-      - name: Check native overlay
+      - name: Test screen placement
         run: |
-          cc -Wall -Werror crates/buadive-app/tests/placement.c -o "$RUNNER_TEMP/placement"
+          cc -Wall -Werror crates/buadive-app/tests/placement.c -lm -o "$RUNNER_TEMP/placement"
           "$RUNNER_TEMP/placement"
-          xcrun clang -fsyntax-only -fobjc-arc -mmacosx-version-min=14.0 crates/buadive-app/src/notch/panel.m
-      - name: Test speech and app on the host
-        run: cargo test --locked -p buadive-voice -p buadive-app
+      - name: Test shared Rust code
+        run: dbus-run-session -- xvfb-run -a cargo test --locked -p buadive-voice -p buadive-app
   build:
-    runs-on: macos-15-intel
+    # Retry on Intel if GitHub cannot assign a native Mac to this run.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 75
     env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
@@ -51,16 +49,29 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            target/release
             target/aarch64-apple-darwin/release
-          key: personal-cross-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: personal-v5-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            personal-cross-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            personal-cross-arm64-
-      - name: Set up Apple Silicon target
-        run: rustup target add aarch64-apple-darwin
-      - name: Package ad hoc signed app
+            personal-v5-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            personal-v5-${{ runner.arch }}-
+      - name: Check speech protocol
+        run: python3 -m unittest discover -s crates/buadive-voice/tests -p 'test_*.py' -v
+      - name: Check native overlay
         run: |
-          sh scripts/package-mac.sh --cross-arm64
+          cc -Wall -Werror crates/buadive-app/tests/placement.c -o "$RUNNER_TEMP/placement"
+          "$RUNNER_TEMP/placement"
+          xcrun clang -fsyntax-only -fobjc-arc -mmacosx-version-min=14.0 crates/buadive-app/src/notch/panel.m
+      - name: Run Mac tests and build the Apple Silicon app
+        run: |
+          if [ "$(uname -m)" = arm64 ]; then
+            cargo test --locked --release -p buadive-voice -p buadive-app
+            sh scripts/package-mac.sh
+          else
+            rustup target add aarch64-apple-darwin
+            cargo test --locked -p buadive-voice -p buadive-app
+            sh scripts/package-mac.sh --cross-arm64
+          fi
           hdiutil verify target/release/BUA-Dive-macOS-arm64.dmg
       - uses: actions/upload-artifact@v4
         with:
