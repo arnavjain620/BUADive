@@ -34,7 +34,7 @@ cargo test --locked -p buadive-app -p buadive-voice
 sh scripts/package-mac.sh
 ```
 
-The workflow uses a standard Apple Silicon runner and uploads an ad hoc signed DMG. No Developer ID or notarization is included. The tests cover the protocol and model discovery with fixtures. Real transcription, microphone quality, app focus, shortcut conflicts and multiple monitors need a physical Mac.
+The workflow runs host tests on an Intel Mac, compiles for Apple Silicon, verifies the arm64 architecture, and uploads an ad hoc signed DMG. No Developer ID or notarization is included. The tests cover the protocol and model discovery with fixtures. Real transcription, microphone quality, app focus, shortcut conflicts and multiple monitors need a physical Mac.
 
 ---
 

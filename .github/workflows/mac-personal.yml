@@ -9,9 +9,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
@@ -23,10 +24,10 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target/release
-          key: personal-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+            target/aarch64-apple-darwin/release
+          key: personal-cross-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
-            personal-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            personal-cross-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Check speech protocol
         run: python3 -m unittest discover -s crates/buadive-voice/tests -p 'test_*.py' -v
       - name: Check native overlay
@@ -34,11 +35,13 @@ jobs:
           cc -Wall -Werror crates/buadive-app/tests/placement.c -o "$RUNNER_TEMP/placement"
           "$RUNNER_TEMP/placement"
           xcrun clang -fsyntax-only -fobjc-arc -mmacosx-version-min=14.0 crates/buadive-app/src/notch/panel.m
-      - name: Test speech and app
-        run: cargo test --release --locked -p buadive-voice -p buadive-app
+      - name: Set up Apple Silicon target
+        run: rustup target add aarch64-apple-darwin
+      - name: Test speech and app on the host
+        run: cargo test --locked -p buadive-voice -p buadive-app
       - name: Package ad hoc signed app
         run: |
-          sh scripts/package-mac.sh
+          sh scripts/package-mac.sh --cross-arm64
           hdiutil verify target/release/BUA-Dive-macOS-arm64.dmg
       - uses: actions/upload-artifact@v4
         with:
