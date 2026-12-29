@@ -54,6 +54,8 @@ pub struct StreamingActionParser {
     mode: StreamMode,
     scan_pos: usize,
     in_steps_array: bool,
+    /// The steps array has ended. Other fields may follow it, and none of them is a step.
+    steps_closed: bool,
     last_seq: u64,
     next_implicit_seq: u64,
     terminal_seen: bool,
@@ -75,6 +77,7 @@ impl StreamingActionParser {
             mode: StreamMode::Undecided,
             scan_pos: 0,
             in_steps_array: false,
+            steps_closed: false,
             last_seq: 0,
             next_implicit_seq: 1,
             terminal_seen: false,
@@ -308,6 +311,10 @@ impl StreamingActionParser {
             }
         }
 
+        if self.steps_closed {
+            return;
+        }
+
         if !self.in_steps_array {
             let haystack = &self.buffer[self.scan_pos..];
             let key_pos = haystack
@@ -345,6 +352,7 @@ impl StreamingActionParser {
             }
             if rest.starts_with(']') {
                 self.scan_pos = start + 1;
+                self.steps_closed = true;
                 break;
             }
             if !rest.starts_with('{') {
