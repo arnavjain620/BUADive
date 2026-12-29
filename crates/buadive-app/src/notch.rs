@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_skia::{
-    Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
     Stroke, Transform,
 };
 #[cfg(windows)]
@@ -171,6 +171,10 @@ fn state_slot() -> &'static Arc<parking_lot::Mutex<Option<NotchWindowState>>> {
     NOTCH_STATE.get_or_init(|| Arc::new(parking_lot::Mutex::new(None)))
 }
 
+#[cfg(not(target_os = "macos"))]
+use tiny_skia::FilterQuality;
+
+#[cfg(not(target_os = "macos"))]
 fn bua_logo_pixmap() -> &'static Pixmap {
     static LOGO: OnceLock<Pixmap> = OnceLock::new();
     LOGO.get_or_init(|| {
@@ -677,7 +681,7 @@ fn tick_notch_animation(hwnd: Window) {
             network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
             cli_startup: cli_startup.as_deref(),
             speaking,
-            floating: st.shared.config.read().floating_notch,
+            floating: floating_notch(st.shared.config.read().floating_notch),
             compact,
             running: live.running,
             listening,
@@ -816,7 +820,7 @@ fn render_and_present(hwnd: Window) {
         network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
         cli_startup: cli_startup.as_deref(),
         speaking,
-        floating: st.shared.config.read().floating_notch,
+        floating: floating_notch(st.shared.config.read().floating_notch),
         compact,
         running: live.running,
         listening,
@@ -1003,28 +1007,32 @@ fn paint_compact_notch(
     let (phase, primary_label, sub_label) = resolve_compact_phase(rows);
     let sec = rows.seconds;
 
-    // Crisp BUA logo on left — zero glow or ring behind logo!
-    let logo_size = (15.0 + t * 3.0) * scale;
-    let logo_cx = 20.0 + t * 2.0;
-    let logo_scale = logo_size / 256.0;
-    frame.draw_pixmap(
-        0,
-        0,
-        bua_logo_pixmap().as_ref(),
-        &PixmapPaint {
-            quality: FilterQuality::Bicubic,
-            ..Default::default()
-        },
-        Transform::from_row(
-            logo_scale,
-            0.0,
-            0.0,
-            logo_scale,
-            logo_cx * scale - logo_size * 0.5,
-            cy * scale - logo_size * 0.5,
-        ),
-        None,
-    );
+    // The native keyboard control occupies this slot on macOS.
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Crisp BUA logo on left — zero glow or ring behind logo!
+        let logo_size = (15.0 + t * 3.0) * scale;
+        let logo_cx = 20.0 + t * 2.0;
+        let logo_scale = logo_size / 256.0;
+        frame.draw_pixmap(
+            0,
+            0,
+            bua_logo_pixmap().as_ref(),
+            &PixmapPaint {
+                quality: FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            Transform::from_row(
+                logo_scale,
+                0.0,
+                0.0,
+                logo_scale,
+                logo_cx * scale - logo_size * 0.5,
+                cy * scale - logo_size * 0.5,
+            ),
+            None,
+        );
+    }
 
     if t <= 0.68 {
         // Idle collapsed pill monochrome resting wave
@@ -1391,23 +1399,27 @@ fn paint_notch(
 
     let transform = Transform::from_scale(scale, scale);
 
-    // Crisp BUA PNG logo on the left (present in both idle pill and Row 1 of expanded notch!)
-    let logo_size = (15.0 + t * 3.0) * scale;
-    let logo_x = (14.0 + t * 1.0) * scale;
-    let logo_y = ((IDLE_H as f32 * 0.5) * (1.0 - t) + (ROW1_Y0 + ROW1_H * 0.5) * t) * scale
-        - logo_size * 0.5;
-    let logo_scale = logo_size / 256.0;
-    frame.draw_pixmap(
-        0,
-        0,
-        bua_logo_pixmap().as_ref(),
-        &PixmapPaint {
-            quality: FilterQuality::Bicubic,
-            ..Default::default()
-        },
-        Transform::from_row(logo_scale, 0.0, 0.0, logo_scale, logo_x, logo_y),
-        None,
-    );
+    // The native keyboard control occupies this slot on macOS.
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Crisp BUA PNG logo on the left (present in both idle pill and Row 1 of expanded notch!)
+        let logo_size = (15.0 + t * 3.0) * scale;
+        let logo_x = (14.0 + t * 1.0) * scale;
+        let logo_y = ((IDLE_H as f32 * 0.5) * (1.0 - t) + (ROW1_Y0 + ROW1_H * 0.5) * t) * scale
+            - logo_size * 0.5;
+        let logo_scale = logo_size / 256.0;
+        frame.draw_pixmap(
+            0,
+            0,
+            bua_logo_pixmap().as_ref(),
+            &PixmapPaint {
+                quality: FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            Transform::from_row(logo_scale, 0.0, 0.0, logo_scale, logo_x, logo_y),
+            None,
+        );
+    }
 
     // Monochrome level meter.
     let bars = 16usize;
@@ -1907,6 +1919,15 @@ fn floating_notch_rounds_the_top_without_changing_the_default() {
             assert_eq!(frame.pixel(w / 2, 0).unwrap().alpha(), 255);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+static PINNED: AtomicBool = AtomicBool::new(false);
+
+fn floating_notch(configured: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    if PINNED.load(Ordering::Acquire) { return true; }
+    configured
 }
 
 fn notch_path(w: f32, h: f32, bottom_r: f32, floating: bool) -> Option<tiny_skia::Path> {

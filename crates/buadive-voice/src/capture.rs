@@ -1,5 +1,5 @@
 use crate::corrector::ContextSpeechCorrector;
-use crate::ffi::TranscribeEngine;
+use crate::SpeechBackend;
 use crate::resampler::Resampler16k;
 use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
@@ -166,6 +166,13 @@ impl VoiceEngine {
     }
 
     pub fn reload(&self, config: VoiceConfig) {
+        {
+            let mut ui = self.ui_state.write();
+            ui.ready = false;
+            ui.reloading = true;
+            ui.last_error = None;
+            ui.backend_label = "Loading speech model…".into();
+        }
         let _ = self.tx.send(VoiceCmd::Reload(config));
     }
 
@@ -265,13 +272,13 @@ fn run_with_config(
         cfg.speaker_threshold,
         profile,
     );
-    let mut engine: Option<TranscribeEngine> = None;
+    let mut engine: Option<SpeechBackend> = None;
     let mut active_backend_label = String::new();
     let mut unloaded_for_idle = false;
     if cfg.enabled {
-        match TranscribeEngine::load_for_voice(cfg) {
+        match SpeechBackend::load_for_voice(cfg) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                let label = eng.label();
                 tracing::info!("Local STT ready: {}", label);
                 active_backend_label = label.clone();
                 let mut st = ui.write();
@@ -333,9 +340,9 @@ fn run_with_config(
                     st.backend_label = "Loading speech model…".into();
                     st.last_error = None;
                 }
-                match TranscribeEngine::load_for_voice(cfg) {
+                match SpeechBackend::load_for_voice(cfg) {
                     Ok(eng) => {
-                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        let label = eng.label();
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
                         active_backend_label = label.clone();
                         engine = Some(eng);
@@ -442,6 +449,12 @@ fn run_with_config(
                         st.rms_level = 0.0;
                         st.waveform = [0.0; 16];
                         st.last_error = Some(format!("Mic error: {e:#}"));
+                    }
+                    if stt.failed() {
+                        listening_flag.store(false, Ordering::SeqCst);
+                        let mut st = ui.write();
+                        st.ready = false;
+                        st.last_error = Some(format!("{e:#}. Reload Parakeet in Voice settings."));
                     }
                     // If user did not mute, retry cleanly after a short backoff (e.g. USB mic reconnect)
                     if listening_flag.load(Ordering::SeqCst) {
@@ -665,7 +678,7 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
-    stt: &mut TranscribeEngine,
+    stt: &mut SpeechBackend,
     steerer: &mut IncrementalWordSteerer,
     vad: &mut VadEngine,
     hub: &SteeringHub,
@@ -829,7 +842,9 @@ fn run_continuous_listening(
                         if utterance_pcm.len() < 48_000 {
                             utterance_pcm.extend_from_slice(&lead);
                         }
-                        let _ = stt.feed_voiced(&lead, true);
+                        if let Err(error) = stt.feed_voiced(&lead, true) {
+                            if stt.failed() { return Err(error); }
+                        }
                         // Current frame was included in `lead`, skip feeding it twice!
                         speech_frames += 1;
                         quiet_frames = 0;
@@ -853,7 +868,12 @@ fn run_continuous_listening(
 
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
-            if let Ok(text) = stt.feed_voiced(&frame, voiced) {
+            {
+                let text = match stt.feed_voiced(&frame, voiced) {
+                    Ok(text) => text,
+                    Err(error) if stt.failed() => return Err(error),
+                    Err(_) => String::new(),
+                };
                 // D4.1 §2: Preserve trailing decoder boundary information BEFORE trimming!
                 let had_trailing_ws = text.ends_with(char::is_whitespace);
                 let trimmed = text.trim();
@@ -1028,7 +1048,11 @@ fn run_continuous_listening(
             let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
-                let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
+                let final_text = match stt.finalize() {
+                    Ok(text) => text,
+                    Err(error) if stt.failed() => return Err(error),
+                    Err(_) => last_partial.clone(),
+                };
                 let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
                 } else {
@@ -1384,7 +1408,7 @@ fn wait_for_a_possible_correction_but_stop_immediately() {
     assert!(!is_immediate_stop("Han sagde stop"));
 }
 
-fn is_cancel_command(text: &str) -> bool {
+pub fn is_cancel_command(text: &str) -> bool {
     let clean: String = text
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())

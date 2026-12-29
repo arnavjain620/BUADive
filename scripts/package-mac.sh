@@ -1,19 +1,31 @@
 #!/bin/sh
-# Build BUA Dive.app, the zip used by the updater and a disk image.
+# Build BUA Dive Personal.app, the zip used by the updater and a disk image.
 # SIGN_IDENTITY="Developer ID Application: …" signs for distribution. NOTARY_PROFILE names a
 # `notarytool store-credentials` profile. Without them the app is signed for this Mac only.
 set -eu
 cd "$(dirname "$0")/.."
-[ "$(uname -m)" = arm64 ] || { echo "Build on an Apple Silicon Mac" >&2; exit 1; }
-
-cargo build --locked --release -p buadive-app --bin buadive
 release="${CARGO_TARGET_DIR:-target}/release"
-version=$("$release/buadive" --version | cut -d' ' -f2)
+if [ "$(uname -m)" = arm64 ]; then
+    cargo build --locked --release -p buadive-app --bin buadive
+    binary="$release/buadive"
+    version=$("$binary" --version | cut -d' ' -f2)
+elif [ "${1:-}" = --cross-arm64 ] && [ "$(uname -s)" = Darwin ]; then
+    # Intel hosts can package the app, but cannot launch the arm64 binary to read its version.
+    cargo build --locked --release --target aarch64-apple-darwin -p buadive-app --bin buadive
+    binary="${CARGO_TARGET_DIR:-target}/aarch64-apple-darwin/release/buadive"
+    version=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c '
+import json,sys
+print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "buadive-app"))')
+else
+    echo "Use an Apple Silicon Mac or pass --cross-arm64 on an Intel Mac with the Rust ARM target." >&2
+    exit 1
+fi
+lipo "$binary" -verify_arch arm64
 stage="$release/macos"
-app="$stage/BUA Dive.app"
+app="$stage/BUA Dive Personal.app"
 rm -rf "$stage"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/icon.iconset"
-cp "$release/buadive" "$app/Contents/MacOS/buadive"
+cp "$binary" "$app/Contents/MacOS/buadive"
 
 for size in 16 32 128 256 512; do
     sips -z $size $size assets/logo.png --out "$stage/icon.iconset/icon_${size}x${size}.png" >/dev/null
@@ -43,7 +55,7 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
 fi
 ditto -c -k --keepParent "$app" "$zip"
 mkdir "$stage/dmg"
-ditto "$app" "$stage/dmg/BUA Dive.app"
+ditto "$app" "$stage/dmg/BUA Dive Personal.app"
 ln -s /Applications "$stage/dmg/Applications"
-hdiutil create -quiet -volname "BUA Dive" -srcfolder "$stage/dmg" -format UDZO "$dmg"
+hdiutil create -quiet -volname "BUA Dive Personal" -srcfolder "$stage/dmg" -format UDZO "$dmg"
 shasum -a 256 "$zip" "$dmg"

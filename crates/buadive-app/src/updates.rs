@@ -23,6 +23,9 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
+#[cfg(target_os = "macos")]
+const REPO: &str = "arnavjain620/BUADive";
+#[cfg(not(target_os = "macos"))]
 const REPO: &str = "AliSharjeell/BUADive";
 const LIMIT: u64 = 128 * 1024 * 1024;
 const SIG_LIMIT: u64 = 4096;

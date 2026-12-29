@@ -1,4 +1,4 @@
-//! `BUA Dive.app`. The release asset is a zip of the bundle.
+//! `BUA Dive Personal.app`. The release asset is a zip of the bundle.
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
@@ -7,7 +7,7 @@ use std::{
 };
 
 pub const ASSET: &str = "BUA-Dive-macOS-arm64.zip";
-const BUNDLE: &str = "BUA Dive.app";
+const BUNDLE: &str = "BUA Dive Personal.app";
 
 /// The running bundle, or an error for a bare `buadive` binary.
 pub fn installed_path() -> Result<PathBuf> {
@@ -22,7 +22,7 @@ pub fn updates_dir() -> Result<PathBuf> {
     Ok(buadive_core::paths::local_data_root()
         .context("Missing home folder")?
         .join("BUADive-Computer")
-        .join("Updates"))
+        .join("Updates-Personal"))
 }
 
 /// Unpacks next to `target`, so the swap is two renames on one volume.

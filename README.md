@@ -1,3 +1,45 @@
+# BUA Dive Personal for Apple Silicon
+
+This branch starts from [BUA Dive v5.0.0](https://github.com/AliSharjeell/BUADive/releases/tag/v5.0.0). Get the [personal Mac build](https://github.com/arnavjain620/BUADive/actions/workflows/mac-personal.yml?query=branch%3Amac-personal-v5) from a successful run's **Artifacts** section. The upstream release lacks the changes on this branch.
+
+### Using the notch
+
+- Drag the background to reposition the notch, including on another display. It snaps near the edges and remembers the display and location after a restart. Option-click the background to resume automatic placement on the display with your pointer.
+- Click the keyboard icon or press **Option + Shift + T**. Submit with Return or the arrow button. Escape or clicking away discards the draft. The command enters the existing agent session once, after submission. You can leave the microphone muted.
+- Click the rest of the idle notch to toggle the mic. Right-click to change the display mode. The default mic shortcut remains **Option + Shift + Space**.
+- Quit the original app before running Personal to avoid shortcut conflicts. The app bundle and configuration file are separate. Local voice packs, traces and other data under the existing application support folder may be shared.
+
+### Using Parakeet MLX
+
+The built-in Parakeet Ultra option uses GGUF. Choose the separate MLX controls to use your existing TDT v2 weights on Apple Silicon. Personal updates are manual through **Settings → Updates → Open Mac builds**.
+
+1. After setup, open **Settings → Voice → Use Parakeet v2**. You can choose **Continue with text** in onboarding if you only want MLX.
+2. The recognizer looks for a complete local Hugging Face snapshot of `mlx-community/parakeet-tdt-0.6b-v2`. It follows the snapshot links to shared blobs. To select another model compatible with `parakeet-mlx`, enter the full local folder path containing `config.json` and `model.safetensors` and click **Use folder**. The loader checks files locally and never downloads weights.
+3. If OsmoDive's speech environment is installed, the app can use its Python at `~/Library/Application Support/Dive/speech/bin/python` without modifying it. Otherwise run `sh scripts/setup-mlx.sh` in your checkout using uv or Python 3.12. This installs the Python dependencies into a separate environment under `BUADive-Computer/mlx`, which takes precedence. Select **Reload Parakeet v2** afterward.
+4. Speak a short command and check the timeline. If the environment or model fails to load, check the message in Voice, select another model to switch back, or use the keyboard. Transcription runs locally. As with the original app, the active provider may receive commands and relevant screen context.
+
+The helper keeps the model in memory until idle unload, model switch or exit. It streams audio in 480 ms blocks, then decodes the whole utterance once for the final text. The block size is not a measured latency. To compare backends without sending a command to the agent, supply the same short PCM16 WAV to each test:
+
+```sh
+app="/Applications/BUA Dive Personal.app/Contents/MacOS/buadive"
+"$app" test-stt --model mlx:parakeet-v2 --wav /path/to/command.wav
+"$app" test-stt --model "/path/to/your/cohere-model.gguf" --wav /path/to/command.wav
+```
+
+### Build and test from source
+
+```sh
+git clone --branch mac-personal-v5 https://github.com/arnavjain620/BUADive.git
+cd BUADive
+python3 -m unittest discover -s crates/buadive-voice/tests -p 'test_*.py' -v
+cargo test --locked -p buadive-app -p buadive-voice
+sh scripts/package-mac.sh
+```
+
+The workflow runs host tests on an Intel Mac, compiles for Apple Silicon, verifies the arm64 architecture, and uploads an ad hoc signed DMG. No Developer ID or notarization is included. The tests cover the protocol and model discovery with fixtures. Real transcription, microphone quality, app focus, shortcut conflicts and multiple monitors need a physical Mac.
+
+---
+
 <div align="center">
 
 <img src="assets/cursor.png" width="60" alt="">

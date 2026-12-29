@@ -1,5 +1,9 @@
 #[cfg(target_os = "linux")]
 pub mod audience;
+mod backend;
+pub use backend::SpeechBackend;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod mlx;
 pub mod capture;
 pub mod corrector;
 #[cfg(target_os = "macos")]

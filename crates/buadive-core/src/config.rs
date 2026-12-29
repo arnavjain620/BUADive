@@ -905,7 +905,8 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        crate::paths::config_root().join("BUADive-Computer").join("config.json")
+        crate::paths::config_root().join("BUADive-Computer")
+            .join(if cfg!(target_os = "macos") { "config-personal.json" } else { "config.json" })
     }
 
     pub fn load() -> Self {

@@ -3,8 +3,9 @@ use super::*;
 use crate::companion::CompanionState;
 use buadive_cursor::panel::{image_from_pixmap, new_panel, on_main, show_image};
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSEvent, NSPanel, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView};
+use objc2::MainThreadMarker;
+use std::ffi::{c_char, c_void, CStr};
+use objc2_app_kit::{NSEvent, NSPanel, NSScreen};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use parking_lot::Mutex;
 use rune::{AppHandle, Shortcut, ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
@@ -12,7 +13,22 @@ use std::cell::RefCell;
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 
-pub(super) use buadive_cursor::panel::escape_down;
+static EDITING: AtomicBool = AtomicBool::new(false);
+static IGNORE_ESCAPE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn escape_down() -> bool {
+    let down = buadive_cursor::panel::escape_down();
+    if !down { IGNORE_ESCAPE.store(false, Ordering::Relaxed); }
+    down && !EDITING.load(Ordering::Acquire) && !IGNORE_ESCAPE.load(Ordering::Relaxed)
+}
+
+type PanelEvent = extern "C" fn(i32, f64, f64, *const c_char);
+unsafe extern "C" {
+    fn bua_attach(panel: *const c_void, emit: PanelEvent);
+    fn bua_place(frame: *mut NSRect, scale: *mut f64);
+    fn bua_edit();
+    fn bua_dismiss();
+}
 
 const FRAME: Duration = Duration::from_millis(16);
 // Only poll between frames on multi-display setups. Keep the slower refresh for
@@ -33,6 +49,7 @@ enum Input {
     Hover(f64, f64),
     Leave,
     Click(f64, f64),
+    Submit(String),
 }
 
 static INPUT: OnceLock<Sender<Input>> = OnceLock::new();
@@ -61,46 +78,41 @@ pub fn wake() {
     send(Input::Wake);
 }
 
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    struct NotchView;
-
-    impl NotchView {
-        // The app is usually in the background, so the first click has to count.
-        #[unsafe(method(acceptsFirstMouse:))]
-        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-            true
+// Matches the event enum in panel.m. Copy the borrowed UTF-8 before the callback returns.
+extern "C" fn panel_event(kind: i32, x: f64, y: f64, text: *const c_char) {
+    match kind {
+        0 => send(Input::Hover(x, y)),
+        1 => send(Input::Leave),
+        2 => send(Input::Click(x, y)),
+        3 => send(Input::ToggleMode),
+        4 if !text.is_null() => {
+            let raw = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+            send(Input::Submit(raw));
         }
-
-        #[unsafe(method(mouseMoved:))]
-        fn mouse_moved(&self, event: &NSEvent) {
-            let (x, y) = self.top_left(event);
-            send(Input::Hover(x, y));
+        5 => EDITING.store(true, Ordering::Release),
+        6 => {
+            IGNORE_ESCAPE.store(buadive_cursor::panel::escape_down(), Ordering::Relaxed);
+            EDITING.store(false, Ordering::Release);
         }
-
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _event: &NSEvent) {
-            send(Input::Leave);
+        7 => {
+            PINNED.store(x != 0., Ordering::Release);
+            wake();
         }
-
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &NSEvent) {
-            let (x, y) = self.top_left(event);
-            send(Input::Click(x, y));
-        }
-
-        #[unsafe(method(rightMouseUp:))]
-        fn right_mouse_up(&self, _event: &NSEvent) {
-            send(Input::ToggleMode);
-        }
+        _ => {}
     }
-);
+}
 
-impl NotchView {
-    fn top_left(&self, event: &NSEvent) -> (f64, f64) {
-        let at = self.convertPoint_fromView(event.locationInWindow(), None);
-        (at.x, self.bounds().size.height - at.y)
+fn submit_command(hub: &SteeringHub, text: &str) {
+    let raw = text.trim();
+    if raw.is_empty() { return; }
+    if let Some(commands) = buadive_core::app_command::parse(raw) {
+        hub.send_app_commands(&commands);
+    } else if buadive_voice::capture::is_cancel_command(raw) {
+        hub.request_cancel();
+    } else {
+        let words = raw.split_whitespace().count();
+        hub.send(buadive_core::SteerEvent::text_final(raw, words)
+            .in_session(buadive_voice::next_session()));
     }
 }
 
@@ -115,7 +127,7 @@ fn pointer_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     let screens = NSScreen::screens(mtm);
     let primary = screens.firstObject()?;
     let mut bounds = FOLLOW_BOUNDS.lock();
-    if screens.count() < 2 {
+    if screens.count() < 2 || PINNED.load(Ordering::Acquire) {
         *bounds = None;
         return Some(primary);
     }
@@ -138,24 +150,8 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
         BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
     }
     let panel = new_panel(mtm, "BUADive Dynamic Notch");
-    let view: Retained<NotchView> = unsafe { msg_send![NotchView::alloc(mtm), init] };
-    let area = unsafe {
-        NSTrackingArea::initWithRect_options_owner_userInfo(
-            NSTrackingArea::alloc(),
-            NSRect::ZERO,
-            NSTrackingAreaOptions::MouseMoved
-                | NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::ActiveAlways
-                | NSTrackingAreaOptions::InVisibleRect,
-            Some(&view),
-            None,
-        )
-    };
-    view.addTrackingArea(&area);
-    view.setWantsLayer(true);
-    panel.setContentView(Some(&view));
-    panel.setIgnoresMouseEvents(false);
-
+    // BUA retains the panel. AppKit retains its content view and owns all editing state.
+    unsafe { bua_attach(Retained::as_ptr(&panel).cast(), panel_event) };
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
     let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
         .tooltip("BUA Dive · Click to toggle the mic · Right-click to open or quit")
@@ -225,6 +221,13 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
 
 fn handle(input: Input) {
     match input {
+        Input::Submit(raw) => {
+            let hub = state_slot().lock().as_ref().map(|st| st.shared.hub.clone());
+            if let Some(hub) = hub {
+                submit_command(&hub, &raw);
+                wake();
+            }
+        }
         Input::Toggle => toggle_mic(Window),
         Input::Lens => trigger_dive_lens_point(Window),
         Input::ToggleMode => toggle_notch_mode(Window),
@@ -281,6 +284,7 @@ pub(super) fn hide(_: Window) {
     on_main(|_| {
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
+                unsafe { bua_dismiss() };
                 panel.orderOut(None);
             }
         });
@@ -296,10 +300,6 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
     on_main(|mtm| {
         let Some((frame, scale)) = NEXT_FRAME.lock().take() else { return };
         let Some(screen) = pointer_screen(mtm) else { return };
-        let backing = (screen.backingScaleFactor() as f32).max(1.0);
-        if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
-            wake();
-        }
         let NotchFrame { pixels: frame, floating } = frame;
         let Some(image) = image_from_pixmap(&frame) else { return };
         let size = NSSize::new(frame.width() as f64 / scale as f64, frame.height() as f64 / scale as f64);
@@ -310,7 +310,13 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
         } else {
             camera
         };
-        let rect = below_camera(bounds, inset, size);
+        let mut rect = below_camera(bounds, inset, size);
+        let mut backing = screen.backingScaleFactor();
+        unsafe { bua_place(&mut rect, &mut backing) };
+        let backing = (backing as f32).max(1.0);
+        if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
+            wake();
+        }
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
                 show_image(panel, rect, &image, 1.0);
@@ -346,6 +352,11 @@ pub fn attach(handle: AppHandle<CompanionState>) {
     let (chord, lens) = (hotkeys.toggle_notch, hotkeys.dive_lens);
     if !parse_hotkey(&lens).is_ok_and(|key| handle.register_shortcut(key, |_, _| send(Input::Lens)).is_ok()) {
         tracing::debug!("Dive Lens shortcut {lens} unavailable.");
+    }
+    if !parse_hotkey("Alt+Shift+T").is_ok_and(|key| handle.register_shortcut(key, |_, _| {
+        on_main(|_| unsafe { bua_edit() });
+    }).is_ok()) {
+        tracing::warn!("Option-Shift-T unavailable. Click the keyboard on the notch to type.");
     }
     *HOTKEY.lock() = Some((handle, None));
     if let Err(e) = rebind("", &chord) {
@@ -383,6 +394,25 @@ pub fn release_shortcut() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_field_submits_once_and_keeps_controls_local() {
+        let hub = SteeringHub::new();
+        let mut events = hub.subscribe();
+        let mut commands = hub.subscribe_app_commands();
+        submit_command(&hub, "   ");
+        submit_command(&hub, "hide the notch");
+        assert_eq!(commands.try_recv().unwrap(), buadive_core::AppCommand::HideNotch);
+        assert!(events.try_recv().is_err());
+        submit_command(&hub, "  open Calculator  ");
+        let event = events.try_recv().unwrap();
+        assert!(event.is_final && event.is_user_intent());
+        assert_eq!(event.text, "open Calculator");
+        assert_eq!(event.word_count, 2);
+        assert!(events.try_recv().is_err());
+        submit_command(&hub, "stop");
+        assert!(hub.is_cancelled());
+    }
 
     #[test]
     fn validates_shortcuts() {
