@@ -318,7 +318,7 @@ pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens, 
             let at = Rect::new(x, y, w, h);
             let covers: f32 = targets.iter().enumerate()
                 .filter(|(i, _)| !(*i == of && matches!(item, AnnotationItem::Label { .. })))
-                .map(|(i, t)| at.shared(*t) * if i == of { 3. } else { 1. }).sum();
+                .map(|(_, t)| at.shared(*t) * 4.).sum();
             let labels: f32 = placed.iter().map(|p| at.grown(4.).shared(p.at) * 6.).sum();
             // A hidden arrow is worse than a few hidden words of the page.
             let lines = dots.iter().filter(|d| at.grown(2.).holds(**d)).count() as f32 * 1200.;
@@ -327,6 +327,13 @@ pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens, 
         if let Some((_, at)) = best { placed.push(Callout { of, at, lines }); }
     }
     placed
+}
+
+pub fn occupied(items: &[AnnotationItem], screens: Screens) -> Vec<Area> {
+    let items: Vec<&AnnotationItem> = items.iter().collect();
+    let labels = layout(&items, inter(true), screens, &|_, _| 0.);
+    items.iter().map(|i| target(i)).chain(labels.iter().map(|c| c.at))
+        .map(|a| (a.l as i32, a.t as i32, a.r.ceil() as i32, a.b.ceil() as i32)).collect()
 }
 
 struct Canvas {
@@ -558,11 +565,10 @@ pub fn sample() -> Result<Pixmap> {
         }
     }
     let mut items: Vec<AnnotationItem> = Vec::new();
-    for (i, x) in [0, 600].into_iter().enumerate() {
+    for x in [0, 600] {
         items.extend([
             AnnotationItem::Box { x: x + 54, y: 82, width: 142, height: 26, color: None, label: Some("This is the file you asked about".into()), fill_alpha: None },
             AnnotationItem::Circle { cx: x + 356, cy: 95, rx: 44, ry: Some(18), color: Some("orange".into()), label: Some("Sent in March".into()) },
-            arrow((x + 205, 206, x + 310, 226), None, &[(x + 54, 82, x + 196, 108), (x + 312, 77, x + 400, 113)], screen(0, 0), Some("red".into()), Some("Click here to change who can see it, then choose Only me".into())),
             mark(MarkShape::Marker, (x + 57, 285, 134, 21), "", ""),
             mark(MarkShape::Underline, (x + 205, 285, 105, 20), "red", ""),
             mark(MarkShape::Strike, (x + 326, 285, 59, 20), "red", ""),
@@ -571,8 +577,13 @@ pub fn sample() -> Result<Pixmap> {
             mark(MarkShape::Cross, (x + 326, 365, 59, 20), "red", ""),
             mark(MarkShape::Check, (x + 326, 445, 59, 20), "green", ""),
             mark(MarkShape::Bracket, (x + 56, 484, 300, 100), "purple", "These three belong together"),
-            arrow((x + 326, 606, x + 385, 626), Some((x + 58, 646, x + 191, 666)), &[], screen(0, 0), Some("pink".into()), None),
         ]);
+    }
+    for (i, x) in [0, 600].into_iter().enumerate() {
+        let click = Some("Click here to change who can see it, then choose Only me".to_owned());
+        let avoid = occupied(&items, screen);
+        items.push(arrow((x + 205, 206, x + 310, 226), None, &avoid, screen(0, 0), Some("red".into()), click));
+        items.push(arrow((x + 326, 606, x + 385, 626), Some((x + 58, 646, x + 191, 666)), &[], screen(0, 0), Some("pink".into()), None));
         if i == 0 { continue; }
         if let Some(AnnotationItem::Arrow { double, .. }) = items.last_mut() { *double = true; }
     }
@@ -655,6 +666,15 @@ mod tests {
             let labels = layout(&[&item], inter(true), SCREEN, &busy);
             let hidden = line.iter().filter(|p| labels[0].at.holds(**p)).count();
             assert!(hidden <= 1 && labels[0].at.shared(Rect::from(to)) == 0., "{to:?}: {hidden} of {} points, {labels:?}", line.len());
+        }
+        // Other marks and their labels are kept clear, wherever they are.
+        let others: Vec<_> = [(60, 86), (300, 86), (60, 250), (330, 300)].map(|(x, y)| boxed(x, y, "Another one")).into();
+        let free = arrow((205, 170, 310, 190), None, &occupied(&others, SCREEN), SCREEN(0, 0), None, Some("Press this one".into()));
+        let mut all: Vec<&AnnotationItem> = others.iter().collect();
+        all.push(&free);
+        let labels = layout(&all, inter(true), SCREEN, &|_, _| 0.);
+        for (i, item) in others.iter().enumerate() {
+            assert!(labels[4].at.shared(target(item)) == 0. && labels[4].at.shared(labels[i].at) == 0., "{labels:?}");
         }
         // Something is above the box, so its label goes below.
         let item = boxed(400, 300, "Label");

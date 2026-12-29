@@ -115,10 +115,9 @@ pub fn arrow_to(to: Area, from: Option<Area>, avoid: &[Area], color: Option<Stri
     paint::arrow(to, from, avoid, screen, color, label)
 }
 
-/// The area a mark is about.
-pub fn mark_area(item: &AnnotationItem) -> Area {
-    let a = paint::target(item);
-    (a.l as i32, a.t as i32, a.r as i32, a.b as i32)
+/// The areas that marks and their labels need, for keeping arrows away from them.
+pub fn occupied_areas(items: &[AnnotationItem]) -> Vec<Area> {
+    paint::occupied(items, monitor_at)
 }
 
 enum AnnotateCmd {

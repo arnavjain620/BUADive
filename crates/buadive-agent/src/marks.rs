@@ -2,7 +2,7 @@
 //! ways: a control's `id` or `name`, pixels of the last screenshot, or screen coordinates.
 use crate::executor::ShotTransform;
 use anyhow::{anyhow, Result};
-use buadive_cursor::{arrow_to, mark_area, AnnotationItem, MarkShape};
+use buadive_cursor::{arrow_to, occupied_areas, AnnotationItem, MarkShape};
 use buadive_uia::UiSnapshot;
 use serde_json::Value;
 
@@ -280,8 +280,12 @@ pub(crate) fn read(args: &Value, snap: Option<&UiSnapshot>, shot: Option<ShotTra
     };
     // The label of the call is about the marks as a whole, so it is written once.
     let mut label = label.filter(|_| !items.iter().any(|i| text(i, &["label", "text"]).is_some()));
+    // Arrows go where the other marks leave space, including marks that come later in the list.
+    let is_arrow = |obj: &Value| kind_of(obj) == "arrow";
+    let mut known: Vec<AnnotationItem> = items.iter().filter(|obj| !is_arrow(obj))
+        .filter_map(|obj| read_one(obj, &reader, None, None, &[], &mut 0).ok()).flatten().map(|(item, _)| item).collect();
     for obj in items {
-        let placed: Vec<Area> = out.items.iter().map(mark_area).collect();
+        let placed = if is_arrow(obj) { occupied_areas(&known) } else { Vec::new() };
         let marks = match read_one(obj, &reader, color, label, &placed, &mut steps) {
             Ok(marks) => {
                 label = None;
@@ -306,6 +310,7 @@ pub(crate) fn read(args: &Value, snap: Option<&UiSnapshot>, shot: Option<ShotTra
                 }
             }
             if from == Source::Screenshot { out.rough.push(out.items.len()); }
+            if is_arrow(obj) { known.push(item.clone()); }
             out.items.push(item);
         }
     }
