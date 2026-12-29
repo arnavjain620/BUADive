@@ -24,7 +24,7 @@ use buadive_core::{
 use buadive_cursor::{AppCatalog, CursorAnimator};
 use buadive_providers::{probe_all_providers, ProviderEngine};
 use buadive_uia::{UiaEngine, UiaEventWatcher};
-use buadive_voice::{TranscribeEngine, VoiceEngine};
+use buadive_voice::{SpeechBackend, VoiceEngine};
 use clap::{Parser, Subcommand};
 use parking_lot::RwLock;
 use std::path::Path;
@@ -80,7 +80,7 @@ enum Commands {
         #[arg(long)]
         discover: bool,
     },
-    /// Verify local streaming STT (transcribe.cpp + Moonshine Medium / Nemotron GGUF, optional --wav real speech test)
+    /// Verify local streaming STT (GGUF or --model mlx:parakeet-v2, optional --wav real speech test)
     TestStt {
         #[arg(long)]
         wav: Option<String>,
@@ -701,19 +701,17 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
     }
-    println!("Loading transcribe.cpp: {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
-    let mut eng = TranscribeEngine::load(
+    let mut eng = SpeechBackend::load(
         Path::new(&cfg.voice.transcribe_dll_path),
         Path::new(&cfg.voice.stt_model_path),
         cfg.voice.n_threads,
         cfg.voice.use_vulkan,
     )?;
     println!(
-        "Loaded {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
-        eng.model_label(),
-        eng.version(),
+        "Loaded {} in {}ms.",
+        eng.label(),
         started.elapsed().as_millis()
     );
 
@@ -812,7 +810,7 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     eng.begin_stream()?;
     let silence = vec![0.0f32; 1600]; // 100ms @ 16kHz
     let t1 = std::time::Instant::now();
-    let partial = eng.feed(&silence)?;
+    let partial = eng.feed_voiced(&silence, false)?;
     let feed_ms = t1.elapsed().as_millis();
     let final_txt = eng.finalize()?;
     println!(

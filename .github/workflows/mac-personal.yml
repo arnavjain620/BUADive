@@ -1,0 +1,42 @@
+name: Personal Mac build
+on:
+  push:
+    branches: [mac-personal]
+permissions:
+  contents: read
+concurrency:
+  group: mac-personal
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: personal-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            personal-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Check speech protocol
+        run: python3 -m unittest discover -s crates/buadive-voice/tests -p 'test_*.py' -v
+      - name: Test speech and app
+        run: cargo test --release --locked -p buadive-voice -p buadive-app
+      - name: Package ad hoc signed app
+        run: |
+          sh scripts/package-mac.sh
+          hdiutil verify target/release/BUA-Dive-macOS-arm64.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BUA-Dive-Personal-macOS-arm64
+          if-no-files-found: error
+          path: target/release/BUA-Dive-macOS-arm64.dmg
