@@ -2,7 +2,7 @@
 //! ways: a control's `id` or `name`, pixels of the last screenshot, or screen coordinates.
 use crate::executor::ShotTransform;
 use anyhow::{anyhow, Result};
-use buadive_cursor::{arrow_to, AnnotationItem, MarkShape};
+use buadive_cursor::{arrow_to, mark_area, AnnotationItem, MarkShape};
 use buadive_uia::UiSnapshot;
 use serde_json::Value;
 
@@ -182,8 +182,8 @@ fn kind_of(obj: &Value) -> String {
     }
 }
 
-/// `steps` counts the numbered marks so far.
-fn read_one(obj: &Value, reader: &Reader, color: Option<&str>, label: Option<&str>, steps: &mut u32) -> std::result::Result<Vec<(AnnotationItem, Source)>, String> {
+/// `placed` are areas to keep arrows away from. `steps` counts the numbered marks so far.
+fn read_one(obj: &Value, reader: &Reader, color: Option<&str>, label: Option<&str>, placed: &[Area], steps: &mut u32) -> std::result::Result<Vec<(AnnotationItem, Source)>, String> {
     let kind = kind_of(obj);
     let color = text(obj, &["color"]).or(color).map(str::to_owned);
     let label = text(obj, &["label", "text"]).or(label).map(str::to_owned);
@@ -201,7 +201,7 @@ fn read_one(obj: &Value, reader: &Reader, color: Option<&str>, label: Option<&st
         "arrow" => {
             let to = reader.end(obj, "to").or_else(|| reader.place(obj, "arrow")).ok_or_else(lost)?;
             let from = reader.end(obj, "from");
-            let mut item = arrow_to(to.area, from.map(|f| f.area), &[], color, label);
+            let mut item = arrow_to(to.area, from.map(|f| f.area), placed, color, label);
             if let AnnotationItem::Arrow { double, curve, .. } = &mut item {
                 *double = ["double", "both"].iter().any(|k| obj.get(*k).and_then(Value::as_bool) == Some(true));
                 if let Some(bend) = number(obj, &["curve"]) { *curve = bend as f32; }
@@ -249,7 +249,7 @@ fn read_one(obj: &Value, reader: &Reader, color: Option<&str>, label: Option<&st
                 fill_alpha: number(obj, &["fill_alpha"]).map(|v| v.clamp(0., 255.) as u8),
             }, place.from)];
             if obj.get("arrow").and_then(Value::as_bool) == Some(true) {
-                out.push((arrow_to(place.area, None, &[], color, None), Source::Control));
+                out.push((arrow_to(place.area, None, placed, color, None), Source::Control));
             }
             return Ok(out);
         }
@@ -281,7 +281,8 @@ pub(crate) fn read(args: &Value, snap: Option<&UiSnapshot>, shot: Option<ShotTra
     // The label of the call is about the marks as a whole, so it is written once.
     let mut label = label.filter(|_| !items.iter().any(|i| text(i, &["label", "text"]).is_some()));
     for obj in items {
-        let marks = match read_one(obj, &reader, color, label, &mut steps) {
+        let placed: Vec<Area> = out.items.iter().map(mark_area).collect();
+        let marks = match read_one(obj, &reader, color, label, &placed, &mut steps) {
             Ok(marks) => {
                 label = None;
                 marks

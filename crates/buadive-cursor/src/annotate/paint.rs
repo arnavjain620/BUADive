@@ -190,6 +190,16 @@ fn edge(a: Rect, from: Point, gap: f32) -> Point {
     (cx + dx * reach.min(1.), cy + dy * reach.min(1.))
 }
 
+/// Above, below, left and right of a point.
+fn around((x, y): Point, (w, h): Point) -> [Rect; 4] {
+    [(x - w / 2., y - h - 5.), (x - w / 2., y + 5.), (x - w - 5., y - h / 2.), (x + 5., y - h / 2.)].map(|(l, t)| Rect::new(l, t, w, h))
+}
+
+/// A curve looks less like part of the page. It bends upwards.
+fn curve(tail: Point, tip: Point) -> f32 {
+    if tip.0 >= tail.0 { 0.16 } else { -0.16 }
+}
+
 pub fn arrow(to: Area, from: Option<Area>, avoid: &[Area], screen: Option<Area>, color: Option<String>, label: Option<String>) -> AnnotationItem {
     let to = Rect::from(to);
     let is_point = |a: Rect| a.r - a.l < 2. && a.b - a.t < 2.;
@@ -198,7 +208,9 @@ pub fn arrow(to: Area, from: Option<Area>, avoid: &[Area], screen: Option<Area>,
         Some(from) if is_point(from) => from.center(),
         Some(from) => edge(from, to.center(), 5.),
         None => {
-            // Space for the label is needed at the tail.
+            // The label goes at the tail, so there has to be space for it next to the arrow.
+            let font = inter(true);
+            let label = label.as_deref().map(|text| extent(&wrap(text, font), font));
             let screen = screen.map_or(to.grown(400.), |s| Rect::from(s).grown(-36.));
             let mut best = (f32::MAX, (to.l - 90., to.t - 60.));
             for (i, (x, y)) in [(-0.8f32, -0.6f32), (0.8, -0.6), (-0.8, 0.6), (0.8, 0.6), (-1., 0.), (1., 0.), (0., -1.), (0., 1.)].into_iter().enumerate() {
@@ -206,16 +218,24 @@ pub fn arrow(to: Area, from: Option<Area>, avoid: &[Area], screen: Option<Area>,
                 let tail = (start.0 + x * 105., start.1 + y * 105.);
                 let mut cost = i as f32 * 0.1;
                 if !screen.holds(tail) { cost += 100.; }
-                let near = Rect::new(tail.0 - 70., tail.1 - 24., 140., 48.);
-                cost += avoid.iter().map(|a| Rect::from(*a)).filter(|a| near.shared(*a) > 0.).count() as f32 * 10.;
+                let tip = edge(to, tail, gap(to));
+                let line = bend(tail, tip, curve(tail, tip));
+                let blocked = |a: Rect| avoid.iter().filter(|o| a.shared(Rect::from(**o)) > 0.).count() as f32 * 10.;
+                cost += line.iter().map(|p| blocked(Rect::new(p.0, p.1, 1., 1.))).fold(0., f32::max);
+                if let Some(size) = label {
+                    cost += around(tail, size).into_iter().map(|a| {
+                        let outside = size.0 * size.1 - a.shared(screen.grown(30.));
+                        blocked(a) + if outside > 1. { 40. } else { 0. }
+                            + line.iter().filter(|p| a.grown(2.).holds(**p)).count() as f32 * 5. + a.shared(to) / 10.
+                    }).fold(f32::MAX, f32::min);
+                }
                 if cost < best.0 { best = (cost, tail); }
             }
             best.1
         }
     };
     let tip = edge(to, tail, gap(to));
-    // A curve looks less like part of the page. It bends upwards.
-    let curve = if tip.0 >= tail.0 { 0.16 } else { -0.16 };
+    let curve = curve(tail, tip);
     AnnotationItem::Arrow {
         from_x: tail.0 as i32, from_y: tail.1 as i32, to_x: tip.0 as i32, to_y: tip.1 as i32,
         color, label, curve, double: false,
@@ -252,8 +272,15 @@ fn wrap(text: &str, font: Option<&Font>) -> Vec<String> {
     lines.iter().map(|l| fit(l, TEXT, font, LABEL_WIDTH)).collect()
 }
 
-/// Puts each label next to its mark, where it covers no other mark, label or line.
-pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens) -> Vec<Callout> {
+/// Width and height of a label.
+fn extent(lines: &[String], font: Option<&Font>) -> Point {
+    let w = lines.iter().map(|l| measure_text(l, TEXT, font)).fold(0., f32::max).ceil() + PAD.0 * 2.;
+    (w, lines.len() as f32 * LINE + PAD.1 * 2.)
+}
+
+/// Puts each label next to its mark, where it covers no other mark, label or line, and as little of
+/// the page as possible. `busy` tells how much there is to see under a label of an item.
+pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens, busy: &dyn Fn(usize, Rect) -> f32) -> Vec<Callout> {
     let targets: Vec<Rect> = items.iter().map(|i| target(i)).collect();
     let dots: Vec<Point> = items.iter().filter(|i| !matches!(i, AnnotationItem::Box { .. }))
         .flat_map(|i| strokes(i)).flat_map(|line| {
@@ -265,21 +292,21 @@ pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens) 
         let Some(text) = label(item) else { continue };
         let lines = wrap(text, font);
         if lines.is_empty() { continue; }
-        let w = lines.iter().map(|l| measure_text(l, TEXT, font)).fold(0., f32::max).ceil() + PAD.0 * 2.;
-        let h = lines.len() as f32 * LINE + PAD.1 * 2.;
+        let (w, h) = extent(&lines, font);
         let a = targets[of];
         let options: Vec<Point> = match item {
             AnnotationItem::Label { x, y, .. } => (0..8).map(|n| (*x as f32, *y as f32 + n as f32 * (h + 6.))).collect(),
             AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } => {
                 let (x, y) = (*from_x as f32, *from_y as f32);
                 let (dx, dy) = ((*to_x as f32) - x, (*to_y as f32) - y);
-                let mut around = [(x - w / 2., y - h - 5.), (x - w / 2., y + 5.), (x - w - 5., y - h / 2.), (x + 5., y - h / 2.)];
+                let mut around = around((x, y), (w, h)).map(|a| (a.l, a.t));
                 // Behind the tail first.
                 around.sort_by_key(|(l, t)| ((l + w / 2. - x) * dx + (t + h / 2. - y) * dy) as i64);
                 around.to_vec()
             }
             _ => vec![
                 (a.l, a.t - GAP - h), (a.l, a.b + GAP), (a.r - w, a.t - GAP - h), (a.r - w, a.b + GAP),
+                (a.center().0 - w / 2., a.t - GAP - h), (a.center().0 - w / 2., a.b + GAP),
                 (a.r + GAP + 18., a.center().1 - h / 2.), (a.l - GAP - w, a.center().1 - h / 2.),
                 (a.l + 10., a.t + 10.),
             ],
@@ -294,7 +321,7 @@ pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens) 
                 .map(|(i, t)| at.shared(*t) * if i == of { 3. } else { 1. }).sum();
             let labels: f32 = placed.iter().map(|p| at.grown(4.).shared(p.at) * 6.).sum();
             let lines = dots.iter().filter(|d| at.grown(2.).holds(**d)).count() as f32 * 250.;
-            (covers + labels + lines, at)
+            (covers + labels + lines + busy(of, at), at)
         }).fold(None, |best: Option<(f32, Rect)>, next| if best.is_none_or(|b| next.0 + 1. < b.0) { Some(next) } else { best });
         if let Some((_, at)) = best { placed.push(Callout { of, at, lines }); }
     }
@@ -532,24 +559,34 @@ pub fn sample() -> Result<Pixmap> {
     let mut items: Vec<AnnotationItem> = Vec::new();
     for (i, x) in [0, 600].into_iter().enumerate() {
         items.extend([
-            AnnotationItem::Box { x: x + 52, y: 82, width: 165, height: 28, color: None, label: Some("This is the file you asked about".into()), fill_alpha: None },
-            AnnotationItem::Circle { cx: x + 440, cy: 97, rx: 50, ry: Some(20), color: Some("orange".into()), label: Some("Sent in March".into()) },
-            arrow((x + 215, 205, x + 330, 232), None, &[], screen(0, 0), Some("red".into()), Some("Click here to change who can see it, then choose Only me".into())),
-            mark(MarkShape::Marker, (x + 56, 283, 160, 22), "", ""),
-            mark(MarkShape::Underline, (x + 218, 283, 112, 22), "red", ""),
-            mark(MarkShape::Strike, (x + 380, 283, 80, 22), "red", ""),
-            mark(MarkShape::Step(1), (x + 54, 361, 160, 26), "green", "Open the report"),
-            mark(MarkShape::Step(2), (x + 214, 401, 120, 26), "green", "Then share it"),
-            mark(MarkShape::Cross, (x + 380, 364, 60, 22), "red", ""),
-            mark(MarkShape::Check, (x + 56, 443, 160, 22), "green", ""),
+            AnnotationItem::Box { x: x + 54, y: 82, width: 142, height: 26, color: None, label: Some("This is the file you asked about".into()), fill_alpha: None },
+            AnnotationItem::Circle { cx: x + 356, cy: 95, rx: 44, ry: Some(18), color: Some("orange".into()), label: Some("Sent in March".into()) },
+            arrow((x + 205, 206, x + 310, 226), None, &[], screen(0, 0), Some("red".into()), Some("Click here to change who can see it, then choose Only me".into())),
+            mark(MarkShape::Marker, (x + 57, 285, 134, 21), "", ""),
+            mark(MarkShape::Underline, (x + 205, 285, 105, 20), "red", ""),
+            mark(MarkShape::Strike, (x + 326, 285, 59, 20), "red", ""),
+            mark(MarkShape::Step(1), (x + 54, 362, 142, 26), "green", "Open the report"),
+            mark(MarkShape::Step(2), (x + 199, 402, 117, 26), "green", "Then share it"),
+            mark(MarkShape::Cross, (x + 326, 365, 59, 20), "red", ""),
+            mark(MarkShape::Check, (x + 326, 445, 59, 20), "green", ""),
             mark(MarkShape::Bracket, (x + 56, 484, 300, 100), "purple", "These three belong together"),
-            arrow((x + 380, 602, x + 460, 628), Some((x + 58, 642, x + 210, 668)), &[], screen(0, 0), Some("pink".into()), None),
+            arrow((x + 326, 606, x + 385, 626), Some((x + 58, 646, x + 191, 666)), &[], screen(0, 0), Some("pink".into()), None),
         ]);
         if i == 0 { continue; }
         if let Some(AnnotationItem::Arrow { double, .. }) = items.last_mut() { *double = true; }
     }
     let items: Vec<&AnnotationItem> = items.iter().collect();
-    let labels = layout(&items, Some(font), screen);
+    #[cfg(target_os = "macos")]
+    let map = {
+        let (half, cols, rows) = super::follow::halved(page.pixmap.data(), page.pixmap.width() as usize, page.pixmap.height() as usize);
+        let (small, cols, rows) = super::follow::halved(&half, cols, rows);
+        crate::placement::ScreenMap::new(&small, cols, rows).ok_or_else(|| anyhow!("no map"))?
+    };
+    #[cfg(target_os = "macos")]
+    let busy = |_: usize, a: Rect| super::follow::busy(&map, (0, 0), a);
+    #[cfg(not(target_os = "macos"))]
+    let busy = |_: usize, _: Rect| 0f32;
+    let labels = layout(&items, Some(font), screen, &busy);
     let (x, y, marks) = render(&items, &labels, Some(font), scale, screen, |_| 1.).ok_or_else(|| anyhow!("no marks"))?;
     let paint = tiny_skia::PixmapPaint::default();
     page.pixmap.draw_pixmap((x as f32 * scale) as i32, (y as f32 * scale) as i32, marks.as_ref(), &paint, Transform::identity(), None);
@@ -571,7 +608,7 @@ mod tests {
         items.extend([boxed(0, 0, "Top left"), boxed(1040, 730, "Bottom right corner"), boxed(1040, 0, "Top right")]);
         items.push(arrow((1000, 400, 1060, 430), None, &[], SCREEN(0, 0), None, Some("Press this".into())));
         let items: Vec<&AnnotationItem> = items.iter().collect();
-        let labels = layout(&items, inter(true), SCREEN);
+        let labels = layout(&items, inter(true), SCREEN, &|_, _| 0.);
         assert_eq!(labels.len(), items.len());
         for (i, a) in labels.iter().enumerate() {
             assert!(a.at.l >= 0. && a.at.t >= 0. && a.at.r <= 1200. && a.at.b <= 760., "{a:?}");
@@ -607,6 +644,22 @@ mod tests {
     }
 
     #[test]
+    fn a_label_never_hides_its_arrow_and_prefers_blank_space() {
+        let text = "Click here to change who can see it, then choose Only me";
+        for to in [(205, 206, 310, 226), (10, 10, 90, 34), (1100, 20, 1190, 44), (560, 370, 640, 390), (20, 720, 120, 750), (1080, 720, 1190, 750)] {
+            let item = arrow(to, None, &[], SCREEN(0, 0), None, Some(text.into()));
+            let labels = layout(&[&item], inter(true), SCREEN, &|_, _| 0.);
+            let line = &strokes(&item)[0];
+            let hidden = line.iter().filter(|p| labels[0].at.holds(**p)).count();
+            assert!(hidden <= 1 && labels[0].at.shared(Rect::from(to)) == 0., "{to:?}: {hidden} of {} points, {labels:?}", line.len());
+        }
+        // Something is above the box, so its label goes below.
+        let item = boxed(400, 300, "Label");
+        let labels = layout(&[&item], inter(true), SCREEN, &|_, a| if a.t < 300. { 900. } else { 0. });
+        assert!(labels[0].at.t >= 330., "{labels:?}");
+    }
+
+    #[test]
     fn every_kind_of_mark_draws_and_grows_until_it_is_whole() {
         let a = (200, 200, 160, 40);
         let mut all = vec![boxed(200, 200, "Label"), boxed(200, 200, "#12"),
@@ -620,7 +673,7 @@ mod tests {
         }
         for item in &all {
             let items = [item];
-            let labels = layout(&items, inter(true), SCREEN);
+            let labels = layout(&items, inter(true), SCREEN, &|_, _| 0.);
             let ink = |t: f32| {
                 let (_, _, p) = render(&items, &labels, inter(true), 2., SCREEN, |_| t).unwrap();
                 p.pixels().iter().map(|p| u64::from(p.alpha())).sum::<u64>()

@@ -114,6 +114,8 @@ impl Print {
 }
 
 pub struct Follow {
+    /// What the page looked like without marks, and which display it is on.
+    map: Option<(ScreenMap, Area)>,
     prints: Vec<Option<Rc<Print>>>,
     /// Checks in a row that did not find the content.
     misses: Vec<u8>,
@@ -129,7 +131,7 @@ pub struct Follow {
 impl Default for Follow {
     fn default() -> Self {
         let now = Instant::now();
-        Self { prints: vec![], misses: vec![], scrolling: false, scrolls: 0, scrolled: now, looked: now, front: None }
+        Self { map: None, prints: vec![], misses: vec![], scrolling: false, scrolls: 0, scrolled: now, looked: now, front: None }
     }
 }
 
@@ -151,17 +153,25 @@ impl Follow {
         }
         let (x, y) = items.first().map(|i| paint::target(i)).map_or((0, 0), |a| (((a.l + a.r) / 2.) as i32, ((a.t + a.b) / 2.) as i32));
         let seen = look(x, y);
-        if let Some((view, bgra)) = &seen && !rough.is_empty()
-            && let (small, cols, rows) = halved(bgra, view.cols as usize, view.rows as usize)
-            && let Some(map) = ScreenMap::new(&small, cols, rows)
-        {
-            for i in rough { if let Some(item) = items.get_mut(*i) { fit_item(item, &map, view.screen); } }
+        self.map = seen.as_ref().and_then(|(view, bgra)| {
+            let (small, cols, rows) = halved(bgra, view.cols as usize, view.rows as usize);
+            Some((ScreenMap::new(&small, cols, rows)?, view.screen))
+        });
+        if let Some((map, screen)) = &self.map {
+            for i in rough { if let Some(item) = items.get_mut(*i) { fit_item(item, map, *screen); } }
         }
         for item in items.iter() {
             self.prints.push(seen.as_ref().and_then(|(view, _)| Print::new(view, paint::target(item))).map(Rc::new));
             self.misses.push(0);
         }
         (self.scrolls, self.scrolling, self.looked) = (scroll_events(), false, Instant::now());
+    }
+
+    /// How much of the page a label would cover for a mark that moved this far.
+    pub fn busy(&self, (dx, dy): (i32, i32), a: paint::Rect) -> f32 {
+        let (dx, dy) = (dx as f32, dy as f32);
+        let was = paint::Rect { l: a.l - dx, t: a.t - dy, r: a.r - dx, b: a.b - dy };
+        self.map.as_ref().map_or(0., |(map, screen)| busy(map, (screen.0, screen.1), was))
     }
 
     /// Returns whether any mark has to be drawn again.
@@ -212,8 +222,17 @@ impl Follow {
     }
 }
 
+/// How much there is to see in an area. It counts for less than other marks and labels do.
+pub(super) fn busy(map: &ScreenMap, (left, top): (i32, i32), a: paint::Rect) -> f32 {
+    let cell = |v: f32, from: i32, end: usize| (((v as i32 - from) / CELL).max(0) as usize).min(end);
+    let (l, r) = (cell(a.l, left, map.cols()), cell(a.r, left, map.cols()));
+    let (t, b) = (cell(a.t, top, map.rows()), cell(a.b, top, map.rows()));
+    if r <= l || b <= t { return 0.; }
+    map.detail(l, t, r - l, b - t) as f32 * 0.05
+}
+
 /// The picture at one sample for every `CELL` points.
-fn halved(bgra: &[u8], cols: usize, rows: usize) -> (Vec<u8>, usize, usize) {
+pub(super) fn halved(bgra: &[u8], cols: usize, rows: usize) -> (Vec<u8>, usize, usize) {
     const N: usize = CELL as usize;
     let (w, h) = (cols / N, rows / N);
     let mut small = Vec::with_capacity(w * h * 4);

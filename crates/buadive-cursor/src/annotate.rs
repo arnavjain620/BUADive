@@ -115,6 +115,12 @@ pub fn arrow_to(to: Area, from: Option<Area>, avoid: &[Area], color: Option<Stri
     paint::arrow(to, from, avoid, screen, color, label)
 }
 
+/// The area a mark is about.
+pub fn mark_area(item: &AnnotationItem) -> Area {
+    let a = paint::target(item);
+    (a.l as i32, a.t as i32, a.r as i32, a.b as i32)
+}
+
 enum AnnotateCmd {
     Show {
         items: Vec<AnnotationItem>,
@@ -278,11 +284,15 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         if !dirty && opacity == before {
             continue;
         }
-        let shown: Vec<(AnnotationItem, f32)> = marks.iter()
-            .filter_map(|m| Some((shifted(&m.item, m.moved?), m.drawn()))).collect();
-        let items: Vec<&AnnotationItem> = shown.iter().map(|(item, _)| item).collect();
+        let shown: Vec<(AnnotationItem, f32, (i32, i32))> = marks.iter()
+            .filter_map(|m| Some((shifted(&m.item, m.moved?), m.drawn(), m.moved?))).collect();
+        let items: Vec<&AnnotationItem> = shown.iter().map(|(item, ..)| item).collect();
+        #[cfg(target_os = "macos")]
+        let busy = |i: usize, a: paint::Rect| follow.busy(shown[i].2, a);
+        #[cfg(not(target_os = "macos"))]
+        let busy = |_: usize, _: paint::Rect| 0f32;
         let scale = main_scale();
-        let labels = layout(&items, font, monitor_at);
+        let labels = layout(&items, font, monitor_at, &busy);
         match render(&items, &labels, font, scale, monitor_at, |i| shown[i].1) {
             Some((x, y, pixmap)) => {
                 panel.present_scaled(x, y, &pixmap, scale, opacity);

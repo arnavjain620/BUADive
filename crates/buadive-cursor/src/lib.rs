@@ -18,7 +18,7 @@ pub mod som;
 pub mod typography;
 
 pub use annotate::{
-    arrow_to, clear_screen_annotations, show_fitted_annotations, show_screen_annotations, AnnotationItem, MarkShape,
+    arrow_to, clear_screen_annotations, mark_area, show_fitted_annotations, show_screen_annotations, AnnotationItem, MarkShape,
 };
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 #[cfg(unix)]
