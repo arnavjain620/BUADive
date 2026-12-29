@@ -31,11 +31,14 @@ jobs:
           cc -Wall -Werror crates/buadive-app/tests/placement.c -lm -o "$RUNNER_TEMP/placement"
           "$RUNNER_TEMP/placement"
       - name: Test shared Rust code
-        run: dbus-run-session -- xvfb-run -a cargo test --locked -p buadive-voice -p buadive-app
+        run: >
+          dbus-run-session -- xvfb-run -a cargo test --locked --no-fail-fast -p buadive-cursor
+          -p buadive-voice -p buadive-providers -p buadive-agent -p buadive-app
   test:
     name: Mac tests
-    # Runs beside the build, so neither waits for the other.
-    runs-on: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-26-intel' }}
+    # Runs beside the build, so neither waits for the other. GitHub does not reliably assign
+    # Apple Silicon runners to this repository, so every Mac job uses Intel.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -64,9 +67,47 @@ jobs:
         run: >
           cargo test --locked --no-fail-fast -p buadive-cursor -p buadive-voice
           -p buadive-providers -p buadive-agent -p buadive-app
+  silicon:
+    name: Apple Silicon test programs
+    # Parakeet MLX is only compiled for Apple Silicon. Run these programs on such a Mac.
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/aarch64-apple-darwin/debug
+            target/debug
+          key: personal-silicon-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: personal-silicon-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Build the test programs
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo test --locked --no-run --target aarch64-apple-darwin --message-format json \
+            -p buadive-cursor -p buadive-voice > messages.json
+          mkdir tests
+          python3 - <<'PY'
+          import json, shutil
+          for line in open("messages.json"):
+              m = json.loads(line)
+              if m.get("executable") and m["profile"]["test"]:
+                  shutil.copy(m["executable"], "tests/" + m["target"]["name"])
+          PY
+          ls -l tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tests-macOS-arm64
+          if-no-files-found: error
+          path: tests
   build:
-    # Retry on Intel if GitHub cannot assign a native Mac to this run.
-    runs-on: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-26-intel' }}
+    runs-on: macos-26-intel
     timeout-minutes: 75
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"

@@ -316,10 +316,10 @@ impl ToolExecutor {
         let returned = buadive_cursor::capture_cv_frame(Some(window))
             .is_ok_and(|now| !start.diff(&now).is_visual_change());
         let view = if returned {
-            "The page is back at image 1, so take ix,iy only from image 1.".to_owned()
+            "The page is back at the first of them, so take ix,iy only from that one.".to_owned()
         } else {
             shots.push(buadive_cursor::capture_screenshot(resolution, ScreenshotScope::Window, &[])?);
-            format!("Image {} shows where the page is now, so take ix,iy only from it.", count + 1)
+            "One more image shows where the page is now, so take ix,iy only from that one.".to_owned()
         };
         Ok(FurtherPages {
             shots,

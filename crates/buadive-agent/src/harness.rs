@@ -2589,6 +2589,7 @@ impl AgentHarness {
                 && pending_images.is_empty()
                 && !continuous_mode
                 && pinned_hwnd.is_none()
+                && !crate::reflex_guard::is_resting()
                 && buadive_providers::discover_local_reflex().is_ready()
             {
                 if let Some(ref snap) = last_snap {
@@ -2872,6 +2873,7 @@ impl AgentHarness {
                                     tracing::debug!("Local Reflex unavailable ({e:#}); routing directly to Cloud LLM");
                                 }
                                 Err(_) => {
+                                    crate::reflex_guard::rest();
                                     self.traces.push_event(
                                         &run_id,
                                         TraceEvent::new(
@@ -3038,7 +3040,8 @@ impl AgentHarness {
             let requested = pending_images.len();
             pending_images.retain(|img| {
                 let hash = fnv1a_64(img.base64_data.as_bytes());
-                if !next_images.should_send(&account_scope_key, context, hash) { return false; }
+                // Several images are described by their order, so none of them can be left out.
+                if !next_images.should_send(&account_scope_key, context, hash) && requested == 1 { return false; }
                 self.traces.update_metrics(&run_id, |m| m.mark_image_requested(hash));
                 true
             });

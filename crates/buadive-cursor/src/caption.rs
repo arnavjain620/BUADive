@@ -354,10 +354,10 @@ fn run(rx: mpsc::Receiver<Message>) {
 /// Text already at `current` stays there unless it covers something and another place is clearly better.
 fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
     let (left, top, right, bottom) = screen();
-    let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
-    let map = capture_without(Some(TITLE), (left, top, right - left, bottom - top), cols, rows)
+    let (across, down) = ((right - left) / CELL, (bottom - top) / CELL);
+    let map = capture_without(Some(TITLE), (left, top, right - left, bottom - top), across, down)
         .ok()
-        .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
+        .and_then(|bgra| ScreenMap::new(&bgra, across as usize, down as usize));
     let Some(map) = map else {
         // The screen can't be read.
         return current.or_else(|| {

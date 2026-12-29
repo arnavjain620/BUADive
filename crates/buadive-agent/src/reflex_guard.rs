@@ -13,6 +13,26 @@ use buadive_providers::stream_parser::StreamedAction;
 use buadive_providers::ReflexDecision;
 use buadive_uia::{is_self_process, is_self_window, UiNode, UiSnapshot};
 use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long the local model is left out after it was too slow. A busy Mac stays busy for a while, and
+/// every timeout adds about a second to a command.
+const REST: Duration = Duration::from_secs(300);
+static SLOW_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Call when the local model did not answer in time.
+pub fn rest() {
+    *SLOW_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+pub fn is_resting() -> bool {
+    rests_at(*SLOW_AT.lock().unwrap_or_else(|e| e.into_inner()), Instant::now())
+}
+
+fn rests_at(slow_at: Option<Instant>, now: Instant) -> bool {
+    slow_at.is_some_and(|at| now.saturating_duration_since(at) < REST)
+}
 
 const INTERACTIVE_ROLES: &[&str] = &[
     "btn", "link", "tab", "item", "chk", "rad", "edit", "combo", "menu", "slider",
@@ -775,6 +795,14 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_local_model_is_left_out_for_a_while_and_then_tried_again() {
+        let now = Instant::now();
+        assert!(!rests_at(None, now));
+        assert!(rests_at(Some(now), now + REST / 2));
+        assert!(!rests_at(Some(now), now + REST));
+    }
     use buadive_providers::parse_reflex_ril;
     use buadive_uia::{BrowserTab, Rect, WindowInfo};
 
