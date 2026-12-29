@@ -3,9 +3,10 @@
 use anyhow::Result;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSPanel, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSPanel, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -97,6 +98,37 @@ pub fn show_image(panel: &NSPanel, frame: CGRect, image: &CGImage, opacity: f32)
     }
 }
 
+struct Press(Box<dyn Fn()>);
+
+define_class!(
+    // SAFETY: NSView may be subclassed, and `new` calls its designated initializer.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Press]
+    struct Button;
+
+    impl Button {
+        // One click is enough while another app is in front.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            (self.ivars().0)();
+        }
+    }
+);
+
+impl Button {
+    fn new(mtm: MainThreadMarker, press: Box<dyn Fn()>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Press(press));
+        let frame = CGRect { origin: CGPoint { x: 0., y: 0. }, size: CGSize { width: 16., height: 16. } };
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
 struct Frame {
     x: i32,
     y: i32,
@@ -113,14 +145,29 @@ pub(crate) struct Panel {
 
 impl Panel {
     pub fn new(_class: &str, title: &str) -> Result<Self> {
+        Ok(Self::with_setup(title, |_, _| {}))
+    }
+
+    /// A panel that calls `press` on the main thread when it is clicked. The app in front stays in front.
+    pub fn clickable(title: &str, press: impl Fn() + Send + 'static) -> Result<Self> {
+        Ok(Self::with_setup(title, move |mtm, panel| {
+            let button = Button::new(mtm, Box::new(press));
+            button.setWantsLayer(true);
+            panel.setContentView(Some(&button));
+            panel.setIgnoresMouseEvents(false);
+        }))
+    }
+
+    fn with_setup(title: &str, setup: impl FnOnce(MainThreadMarker, &NSPanel) + Send + 'static) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let title = title.to_string();
         on_main(move |mtm| {
             let panel = new_panel(mtm, &title);
+            setup(mtm, &panel);
             PANELS.with_borrow_mut(|all| all.insert(id, panel));
         });
-        Ok(Self { id, next: Arc::default() })
+        Self { id, next: Arc::default() }
     }
 
     pub fn present(&self, x: i32, y: i32, pixmap: &Pixmap, opacity: f32) {

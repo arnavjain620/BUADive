@@ -25,6 +25,8 @@ const MORE: &str = "Continues…";
 const ROOMS: [usize; 2] = [9, 4];
 const EDGE: f32 = 6.;
 const FADE: f32 = 0.25;
+/// Size of the round close button.
+const CLOSE: i32 = 24;
 /// Pause between words.
 const PACE: Duration = Duration::from_millis(40);
 
@@ -34,6 +36,9 @@ enum Message {
     /// A whole answer, and how long it stays once written out.
     Whole(String, Duration),
     Clear,
+    /// The user is done with this answer.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Close,
 }
 
 /// Long enough to read, including the time to notice it.
@@ -42,7 +47,7 @@ pub fn reading_time(text: &str) -> Duration {
 }
 
 /// Writes click-through text word by word on the emptiest part of the main display, moving if that
-/// fills up. Finishes an answer started with `stream_caption`. Esc hides it.
+/// fills up. Finishes an answer started with `stream_caption`. Esc hides it, and on a Mac so does its close button.
 pub fn show_caption(text: &str, duration: Duration) {
     send(Message::Whole(text.to_owned(), duration));
 }
@@ -275,22 +280,83 @@ fn continues(old: &[String], new: &[String]) -> bool {
         && new[before.len()].strip_prefix(last.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
+/// The answer lets clicks through, so its close button is a window of its own. The shared title keeps
+/// both out of the picture that a blank place is looked for in.
+#[cfg(target_os = "macos")]
+fn close_button() -> Option<Panel> {
+    Panel::clickable(TITLE, || send(Message::Close)).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn close_button() -> Option<Panel> {
+    None
+}
+
+/// Where the close button goes: left of the first line, or above it at the edge of the screen.
+fn beside(spot: Spot, left: i32) -> (i32, i32) {
+    let x = spot.x - CLOSE - 2;
+    if x >= left + 2 { (x, spot.y + EDGE as i32) } else { (spot.x.max(left + 2), spot.y - CLOSE - 2) }
+}
+
+/// A white cross on a dark disc, with a light rim so that it shows on any background.
+fn cross(scale: f32) -> Option<Pixmap> {
+    use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Stroke, Transform};
+    let (side, at) = (CLOSE as f32, Transform::from_scale(scale, scale));
+    let pixels = (side * scale).ceil() as u32;
+    let mut pixmap = Pixmap::new(pixels, pixels)?;
+    let mut paint = Paint { anti_alias: true, ..Default::default() };
+    for (inset, (r, g, b)) in [(0.5, (235, 235, 240)), (2., (38, 38, 42))] {
+        paint.set_color_rgba8(r, g, b, 255);
+        let disc = PathBuilder::from_circle(side / 2., side / 2., side / 2. - inset)?;
+        pixmap.fill_path(&disc, &paint, FillRule::Winding, at, None);
+    }
+    let (near, far) = (side * 0.35, side * 0.65);
+    let mut path = PathBuilder::new();
+    path.move_to(near, near);
+    path.line_to(far, far);
+    path.move_to(far, near);
+    path.line_to(near, far);
+    paint.set_color_rgba8(255, 255, 255, 255);
+    let stroke = Stroke { width: 2., line_cap: LineCap::Round, ..Default::default() };
+    pixmap.stroke_path(&path.finish()?, &paint, &stroke, at, None);
+    Some(pixmap)
+}
+
+#[test]
+fn the_close_button_never_covers_the_answer() {
+    for (x, y) in [(0, NOTCH), (24, NOTCH), (25, 400), (28, 400), (900, 700)] {
+        let spot = Spot { x, y, width: 400., rows: 20, light: false, busy: false };
+        let (left, top) = beside(spot, 0);
+        assert!(left >= 0 && top > 0, "{x} {y}: {left} {top}");
+        assert!(left + CLOSE <= x || top + CLOSE <= y, "{x} {y}: {left} {top}");
+    }
+    for scale in [1., 2.] {
+        let button = cross(scale).unwrap();
+        let at = |x: f32, y: f32| button.pixel((x * scale) as u32, (y * scale) as u32).unwrap();
+        assert_eq!(at(0., 0.).alpha(), 0, "the corners are clear");
+        assert!(at(12., 12.).red() > 200 && at(12., 5.).red() < 60 && at(12., 5.).alpha() == 255);
+    }
+}
+
 fn run(rx: mpsc::Receiver<Message>) {
     let Ok(panel) = Panel::new("", TITLE) else { return };
+    let close = close_button();
     let mut visible = false;
     let hide = |visible: &mut bool| {
         panel.set_visible(false);
+        if let Some(close) = &close { close.set_visible(false); }
         *visible = false;
     };
     let mut shown: Option<Shown> = None;
-    // Esc was pressed while the answer was arriving, so the rest of it stays hidden.
+    // It was closed while the answer was arriving, so the rest of it stays hidden.
     let mut dismissed = false;
     let mut opacity = 0.;
     loop {
         let busy = shown.as_ref().is_some_and(|s| {
             opacity < 1. || s.words < s.total() || s.turn.is_none() && s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
         });
-        let wait = if busy { 16 } else if shown.is_some() { 50 } else { 150 };
+        // A quick tap of Esc lasts only a few hundredths of a second.
+        let wait = if busy { 16 } else if shown.is_some() { 20 } else { 150 };
         let (text, stay) = match rx.recv_timeout(Duration::from_millis(wait)) {
             // The last word may be cut in half.
             Ok(Message::Part(text)) => (text.rfind(char::is_whitespace).map(|end| text[..end].to_owned()), None),
@@ -298,6 +364,13 @@ fn run(rx: mpsc::Receiver<Message>) {
             Ok(Message::Clear) => {
                 if shown.take().is_some() { hide(&mut visible); }
                 dismissed = false;
+                (None, None)
+            }
+            Ok(Message::Close) => {
+                if let Some(s) = shown.take() {
+                    dismissed = s.stay.is_none();
+                    hide(&mut visible);
+                }
                 (None, None)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (None, None),
@@ -342,8 +415,13 @@ fn run(rx: mpsc::Receiver<Message>) {
         if next != opacity || wrote {
             opacity = next;
             panel.present_scaled(s.spot.x, s.spot.y, &s.pixmap, s.scale, opacity);
+            if let Some(close) = &close && let Some(image) = cross(s.scale) {
+                let (x, y) = beside(s.spot, screen().0);
+                close.present_scaled(x, y, &image, s.scale, opacity);
+            }
             if !visible {
                 panel.set_visible(true);
+                if let Some(close) = &close { close.set_visible(true); }
                 visible = true;
             }
         }

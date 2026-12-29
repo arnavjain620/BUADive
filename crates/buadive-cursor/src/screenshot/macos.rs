@@ -142,8 +142,8 @@ fn filter_for(display: u32, bounds: Bounds, without: Option<&'static str>) -> Re
             SCContentFilter::alloc(), &shared, &NSArray::from_retained_slice(&excluded),
         )
     };
-    // The window may not exist yet, so look for it again next time.
-    if without.is_none() || !excluded.is_empty() {
+    // An answer and its close button share a title. Either may not exist yet, so look again next time.
+    if without.is_none() || excluded.len() >= 2 {
         filters.retain(|(id, _, w, _)| (*id, *w) != (display, without));
         filters.push((display, bounds, without, Sendable(filter.clone())));
     }

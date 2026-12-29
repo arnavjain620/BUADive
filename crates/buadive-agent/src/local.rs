@@ -167,6 +167,31 @@ fn is_self_app_alias(name: &str) -> bool {
     matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer")
 }
 
+/// Whether an app found for `asked` is surely the one that was meant. Until a request is finished,
+/// only the full name counts: "open the bluetooth" may go on with "page", not "file exchange".
+fn is_meant(app: &str, asked: &str, is_final: bool) -> bool {
+    let app = app.to_ascii_lowercase();
+    app == asked || is_final && app.strip_prefix(asked).is_some_and(|rest| rest.starts_with([' ', '-']))
+}
+
+/// The System Settings page for "bluetooth" or "sound settings".
+#[cfg(target_os = "macos")]
+fn settings_page(name: &str) -> Option<&'static str> {
+    let page = [" settings", " preferences", " settings page"].iter().find_map(|end| name.strip_suffix(end));
+    Some(match page.unwrap_or(name) {
+        "bluetooth" | "bluetooth page" => "com.apple.BluetoothSettings",
+        "wifi" | "wi-fi" | "wifi page" | "wi-fi page" => "com.apple.wifi-settings-extension",
+        // Without "settings", these may mean something else.
+        _ if page.is_none() => return None,
+        "display" | "displays" => "com.apple.Displays-Settings.extension",
+        "sound" => "com.apple.Sound-Settings.extension",
+        "notification" | "notifications" => "com.apple.Notifications-Settings.extension",
+        "battery" => "com.apple.Battery-Settings.extension",
+        "keyboard" => "com.apple.Keyboard-Settings.extension",
+        _ => return None,
+    })
+}
+
 /// Instant target-return / tab-switch resolver for `"go back to whatsapp"`, `"return to youtube"`,
 /// `"switch back to paint"`, `"switch to github"`, etc. NEVER fires browser Back (`alt+left`)
 /// when a destination target is named; switches to the already-open tab or window instead!
@@ -274,12 +299,7 @@ fn switch_target_action(
     let desktop_app = known_desktop_app(target);
     let catalog_app = if site_url.is_none() && desktop_app.is_none() && target.len() >= 4 {
         apps.and_then(|c| c.search(Some(target), 1).into_iter().next())
-            .filter(|best| {
-                let b = best.name.to_ascii_lowercase();
-                b == target
-                    || b.strip_prefix(target)
-                        .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('-'))
-            })
+            .filter(|best| is_meant(&best.name, target, is_final))
             .map(|best| best.name)
     } else {
         None
@@ -480,7 +500,11 @@ pub fn launch_with_catalog_state(
                     json!({"url": format!("https://www.google.com/search?q={}", encode_query_param(name))}),
                 ));
             }
-            // Dynamically match any installed Windows app in AppCatalog (exact or clean prefix match, >= 4 chars)
+            #[cfg(target_os = "macos")]
+            if is_final && let Some(id) = settings_page(name) {
+                return Some(("open_url", json!({"url": format!("x-apple.systempreferences:{id}")})));
+            }
+            // Match any installed app in AppCatalog (exact, or a clean prefix of a finished request, >= 4 chars)
             if name.len() >= 4
                 && !is_self_app_alias(name)
                 && !name.contains('.')
@@ -489,12 +513,7 @@ pub fn launch_with_catalog_state(
             {
                 if let Some(catalog) = apps {
                     if let Some(best) = catalog.search(Some(name), 1).into_iter().next() {
-                        let best_low = best.name.to_ascii_lowercase();
-                        let clean_prefix = best_low == name
-                            || best_low
-                                .strip_prefix(name)
-                                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('-'));
-                        if clean_prefix {
+                        if is_meant(&best.name, name, is_final) {
                             return Some(("open_app", json!({"app": best.name})));
                         }
                     }
@@ -1819,4 +1838,25 @@ fn desktop_commands_wait_for_complete_speech() {
         assert!(launch_with_catalog_state(phrase, false, None).is_none());
     }
     assert!(desktop_command("do not go to workspace two").is_none());
+}
+
+#[test]
+fn an_unfinished_request_opens_only_an_app_with_that_full_name() {
+    assert!(!is_meant("Bluetooth File Exchange", "bluetooth", false));
+    assert!(is_meant("Visual Studio Code", "visual studio", true) && is_meant("Notes", "notes", false));
+    assert!(!is_meant("Notesnook", "notes", true));
+    #[cfg(target_os = "macos")]
+    {
+        let catalog = AppCatalog::default();
+        catalog.refresh_fast();
+        let open = |text: &str, is_final| launch_with_catalog_state(text, is_final, Some(&catalog));
+        assert_eq!(open("open the bluetooth", false), None);
+        let page = json!({"url": "x-apple.systempreferences:com.apple.BluetoothSettings"});
+        assert_eq!(open("open the bluetooth settings", true), Some(("open_url", page.clone())));
+        for text in ["open bluetooth", "Open the Bluetooth page.", "open bluetooth settings page"] {
+            assert_eq!(open(text, true), Some(("open_url", page.clone())), "{text}");
+        }
+        assert_eq!(open("open bluetooth file exchange", true).unwrap().0, "open_app");
+        assert_eq!(settings_page("sound"), None);
+    }
 }
