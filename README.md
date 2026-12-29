@@ -1,3 +1,45 @@
+# BUA Dive Personal for Apple Silicon
+
+This branch starts from [BUA Dive v4.0.0](https://github.com/AliSharjeell/BUADive/releases/tag/v4.0.0). Get the [personal Mac build](https://github.com/arnavjain620/BUADive/actions/workflows/mac-personal.yml?query=branch%3Amac-personal) from a successful run's **Artifacts** section. The upstream release lacks the changes on this branch.
+
+### Using the notch
+
+- Drag the background to reposition the notch, including on another display. It snaps near the edges and remembers the display and location after a restart. Option-click the background to return it to the camera.
+- Click the keyboard icon or press **Option + Shift + T**. Submit with Return or the arrow button. Escape or clicking away discards the draft. The command enters the existing agent session once, after submission. You can leave the microphone muted.
+- Click the rest of the idle notch to toggle the mic. Right-click to change the display mode. The default mic shortcut remains **Option + Shift + Space**.
+- Quit the original app before running Personal to avoid shortcut conflicts. The app bundle and configuration file are separate. Local voice packs, traces and other data under the existing application support folder may be shared.
+
+### Using Parakeet MLX
+
+1. After setup, open **Settings → Voice → Use Parakeet v2**. You can choose **Continue with text** in onboarding if you only want MLX.
+2. The recognizer looks for a complete local Hugging Face snapshot of `mlx-community/parakeet-tdt-0.6b-v2`. It follows the snapshot links to shared blobs. To select another model compatible with `parakeet-mlx`, enter the full local folder path containing `config.json` and `model.safetensors` and click **Use folder**. The loader checks files locally and never downloads weights.
+3. If OsmoDive's speech environment is installed, the app can use its Python at `~/Library/Application Support/Dive/speech/bin/python` without modifying it. Otherwise run `sh scripts/setup-mlx.sh` in your checkout using uv or Python 3.12. This installs the Python dependencies into a separate environment under `BUADive-Computer/mlx`, which takes precedence. Select **Reload Parakeet v2** afterward.
+4. Speak a short command and check the timeline. If the environment or model fails to load, check the message in Voice, select another model to switch back, or use the keyboard. Transcription runs locally. As with the original app, the active provider may receive commands and relevant screen context.
+
+The helper keeps the model in memory until idle unload, model switch or exit. It streams audio in 480 ms blocks, then decodes the whole utterance once for the final text. The block size is not a measured latency. To compare backends without sending a command to the agent, supply the same short PCM16 WAV to each test:
+
+```sh
+app="/Applications/BUA Dive Personal.app/Contents/MacOS/buadive"
+"$app" test-stt --model mlx:parakeet-v2 --wav /path/to/command.wav
+"$app" test-stt --model "/path/to/your/cohere-model.gguf" --wav /path/to/command.wav
+```
+
+### Build and test from source
+
+```sh
+git clone --branch mac-personal https://github.com/arnavjain620/BUADive.git
+cd BUADive
+python3 -m unittest discover -s crates/buadive-voice/tests -p 'test_*.py' -v
+cargo test --locked -p buadive-app -p buadive-voice
+sh scripts/package-mac.sh
+```
+
+The workflow uses a standard Apple Silicon runner and uploads an ad hoc signed DMG. No Developer ID or notarization is included. The tests cover the protocol and model discovery with fixtures. Real transcription, microphone quality, app focus, shortcut conflicts and multiple monitors need a physical Mac.
+
+---
+
+## Upstream project overview
+
 <div align="center">
 
 <img src="assets/cursor.png" width="60" alt="">
@@ -126,8 +168,8 @@ With the default **Cohere Transcribe 2 Nano** model, BUA Dive recognizes Arabic 
 
 Needs macOS 14 or later on Apple Silicon.
 
-1. Open **BUA-Dive-macOS-arm64.dmg** from [Releases](https://github.com/AliSharjeell/BUADive/releases) when available, or [build from source](#developer-quick-start). Drag **BUA Dive** to Applications. The app isn't notarized yet, so macOS blocks the first launch. Allow it under **System Settings → Privacy & Security → Open Anyway**.
-2. Under **System Settings → Privacy & Security**, turn on BUA Dive in **Accessibility** (to read and use controls) and in **Screen & System Audio Recording** (for screenshots), then reopen the app. macOS asks for the microphone the first time you talk.
+1. Sign in to GitHub and download the artifact from a successful [Personal Mac build](https://github.com/arnavjain620/BUADive/actions/workflows/mac-personal.yml). Unzip it, open the DMG, and drag **BUA Dive Personal** to Applications. The app isn't notarized yet, so macOS blocks the first launch. Allow it under **System Settings → Privacy & Security → Open Anyway**.
+2. Under **System Settings → Privacy & Security**, turn on BUA Dive Personal in **Accessibility** (to read and use controls) and in **Screen & System Audio Recording** (for screenshots), then reopen the app. macOS asks for the microphone the first time you talk.
 3. Choose **Install voice** (about 308 MiB) or continue with text. The voice files go in `~/Library/Application Support/BUADive-Computer/voice-0.6`.
 4. Choose a provider and sign in. The install buttons use [Homebrew](https://brew.sh). Sign-in opens in Terminal.
 
@@ -135,7 +177,7 @@ An update that isn't signed with the same Developer ID counts as a new app to ma
 
 Voice commands leave out videos and other sound playing on the Mac. To leave out other people and noise too, start listening, open **Settings → Voice → Voice Isolation** and choose **Voice Isolation**. macOS remembers the choice.
 
-What differs on a Mac: the notch sits at the top of the main display, below the camera housing if there is one. Clicking the menu bar icon toggles the mic, and right-clicking it opens or quits the app. **Close to tray** is called **Close to menu bar**. Settings live in `~/Library/Application Support/BUADive-Computer`. A click that Accessibility can't perform moves the pointer and puts it back. Shortcuts are typed by key position on a US layout.
+What differs on a Mac: the notch sits at the top of the main display, below the camera housing if there is one. Clicking the menu bar icon toggles the mic, and right-clicking it opens or quits the app. **Close to tray** is called **Close to menu bar**. Personal settings live in `~/Library/Application Support/BUADive-Computer/config-personal.json`. A click that Accessibility can't perform moves the pointer and puts it back. Shortcuts are typed by key position on a US layout.
 
 ## Using BUA Dive
 
@@ -147,7 +189,7 @@ What differs on a Mac: the notch sits at the top of the main display, below the 
 - Launching BUA Dive while it is already running shows the running window instead of starting a second copy.
 - Listening continues across pauses. One mic session shares a timeline until Stop, a session change or a provider switch. Muting leaves the task running. Use **Stop** on the notch or **Esc** to cancel the task.
 - The agent cursor is a visual overlay. UI Automation can activate controls directly. Native clicks, scrolling, drawing and dragging can temporarily move the Windows pointer. Keyboard shortcuts and fallback typing use desktop focus. Avoid competing input during a gesture.
-- Open **Settings → Updates** to check manually. BUA Dive checks public GitHub releases at launch and every six hours. It stages newer stable installers with a matching GitHub SHA-256 digest. Installed builds apply them on normal exit or when you choose **Install and restart**. Portable builds only install on explicit restart. Updates do not change your settings or voice files.
+- Download Personal updates from the fork’s **Actions** tab. This build does not install original BUA Dive releases.
 - To remove the app, exit it and delete the per-user installation folder and Start menu shortcut. Your settings in `%APPDATA%\BUADive-Computer` and optional local speech files are separate.
 
 ## Workspace Crates
