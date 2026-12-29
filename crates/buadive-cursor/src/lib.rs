@@ -17,10 +17,12 @@ pub mod screenshot;
 pub mod som;
 pub mod typography;
 
-pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
+pub use annotate::{
+    arrow_to, clear_screen_annotations, show_fitted_annotations, show_screen_annotations, AnnotationItem, MarkShape,
+};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 #[cfg(unix)]
-pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
+pub use caption::{clear_caption, reading_time, show_caption, stream_caption, withdraw_caption};
 pub use clipboard::{
     clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
     clipboard_write_text, ClipboardContent,

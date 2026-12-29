@@ -107,13 +107,25 @@ struct Sendable<T>(T);
 unsafe impl<T> Send for Sendable<T> {}
 
 /// Listing displays takes far longer than a capture, so keep one filter per display.
-static FILTERS: Mutex<Vec<(u32, Bounds, Option<&'static str>, Sendable<Retained<SCContentFilter>>)>> = Mutex::new(Vec::new());
+static FILTERS: Mutex<Vec<Filter>> = Mutex::new(Vec::new());
 
-/// `without` leaves out this app's windows with that title.
-fn filter_for(display: u32, bounds: Bounds, without: Option<&'static str>) -> Result<Retained<SCContentFilter>> {
+struct Filter {
+    display: u32,
+    bounds: Bounds,
+    without: &'static [&'static str],
+    /// The windows that were showing when it was built, so it leaves all of them out.
+    knows: Vec<u64>,
+    filter: Sendable<Retained<SCContentFilter>>,
+}
+
+/// `without` leaves out this app's windows with those titles.
+fn filter_for(display: u32, bounds: Bounds, without: &'static [&'static str]) -> Result<Retained<SCContentFilter>> {
     let mut filters = FILTERS.lock();
-    if let Some((.., filter)) = filters.iter().find(|(id, b, w, _)| (*id, *b, *w) == (display, bounds, without)) {
-        return Ok(filter.0.clone());
+    let showing = crate::panel::showing(without);
+    if let Some(f) = filters.iter().find(|f| (f.display, f.bounds, f.without) == (display, bounds, without)
+        && showing.iter().all(|id| f.knows.contains(id)))
+    {
+        return Ok(f.filter.0.clone());
     }
     let (tx, rx) = mpsc::channel();
     let done = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -133,7 +145,7 @@ fn filter_for(display: u32, bounds: Bounds, without: Option<&'static str>) -> Re
     let excluded: Vec<_> = unsafe { content.windows() }
         .iter()
         .filter(|w| unsafe {
-            without.is_some_and(|title| w.title().is_some_and(|t| t.to_string() == title))
+            !without.is_empty() && w.title().is_some_and(|t| without.contains(&t.to_string().as_str()))
                 && w.owningApplication().is_some_and(|app| app.processID() == std::process::id() as i32)
         })
         .collect();
@@ -142,10 +154,10 @@ fn filter_for(display: u32, bounds: Bounds, without: Option<&'static str>) -> Re
             SCContentFilter::alloc(), &shared, &NSArray::from_retained_slice(&excluded),
         )
     };
-    // An answer and its close button share a title. Either may not exist yet, so look again next time.
-    if without.is_none() || excluded.len() >= 2 {
-        filters.retain(|(id, _, w, _)| (*id, *w) != (display, without));
-        filters.push((display, bounds, without, Sendable(filter.clone())));
+    // A window that just appeared may be missing from the list, so look again next time.
+    if excluded.len() >= showing.len() {
+        filters.retain(|f| (f.display, f.without) != (display, without));
+        filters.push(Filter { display, bounds, without, knows: showing, filter: Sendable(filter.clone()) });
     }
     Ok(filter)
 }
@@ -180,12 +192,13 @@ pub(crate) fn capture_scaled_bgra(
     out_w: i32,
     out_h: i32,
 ) -> Result<Vec<u8>> {
-    capture_without(None, (left, top, width, height), out_w, out_h)
+    // Answers on the screen would hide part of the page and read like content.
+    capture_without(&[crate::caption::TITLE], (left, top, width, height), out_w, out_h)
 }
 
-/// Like `capture_scaled_bgra`, leaving out this app's windows with the given title.
+/// Like `capture_scaled_bgra`, leaving out this app's windows with the given titles.
 pub(crate) fn capture_without(
-    title: Option<&'static str>, region: Bounds, out_w: i32, out_h: i32,
+    without: &'static [&'static str], region: Bounds, out_w: i32, out_h: i32,
 ) -> Result<Vec<u8>> {
     if !can_record_screen() {
         bail!(RECORDING_HELP);
@@ -196,7 +209,7 @@ pub(crate) fn capture_without(
         .max_by_key(|(_, _, (s, _))| s.2 as i64 * s.3 as i64)
         .ok_or_else(|| anyhow!("Capture area is outside every display"))?;
 
-    let filter = filter_for(display, bounds, title)?;
+    let filter = filter_for(display, bounds, without)?;
     let image = capture(&filter, source, target.2, target.3).inspect_err(|_| FILTERS.lock().clear())?;
 
     let mut pixels = vec![0u8; (out_w * out_h * 4) as usize];

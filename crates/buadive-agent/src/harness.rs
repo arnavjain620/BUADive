@@ -4183,7 +4183,7 @@ impl AgentHarness {
                         && should_reject_missing_highlight_done(&input.text, &summary)
                     {
                         premature_done_rejects += 1;
-                        recovery_note = "[HIGHLIGHT NOT DRAWN YET]: The user explicitly asked to highlight/annotate on screen, and no `annotate_screen` call has succeeded yet! Call `annotate_screen` with an actual UIA `id`/`name` or converted screen coordinates `(x,y,width,height)` inside `WIN` bounds now before calling done.".into();
+                        recovery_note = "[HIGHLIGHT NOT DRAWN YET]: The user explicitly asked to highlight/annotate on screen, and no `annotate_screen` call has succeeded yet! Call `annotate_screen` with an actual UIA `id`/`name`, or `img_rect` from the last screenshot, now before calling done.".into();
                         self.traces.push_event(
                             &run_id,
                             TraceEvent::new(

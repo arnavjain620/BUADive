@@ -174,6 +174,8 @@ impl LensGesture {
                     to_y: to.1,
                     color: Some(color.to_string()),
                     label: Some("To".into()),
+                    curve: 0.,
+                    double: false,
                 });
             }
             LensGesture::MultiSelect { regions } => {

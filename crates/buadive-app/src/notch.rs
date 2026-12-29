@@ -163,6 +163,9 @@ struct NotchWindowState {
     /// How much of an unfinished answer has been sent to the screen.
     #[cfg(unix)]
     drafted: usize,
+    /// Answers may be on the screen.
+    #[cfg(unix)]
+    captioned: bool,
 }
 
 static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
@@ -222,6 +225,8 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         caption: None,
         #[cfg(unix)]
         drafted: 0,
+        #[cfg(unix)]
+        captioned: false,
     });
 
     std::thread::Builder::new()
@@ -306,12 +311,17 @@ fn live_status(st: &NotchWindowState) -> LiveStatus {
     live
 }
 
-/// Writes each reply on the screen as it arrives, and clears it when the next task starts.
+/// Writes each reply on the screen as it arrives. Earlier ones stay, so that follow-up questions
+/// don't take away the answer they are about.
 #[cfg(unix)]
 fn update_caption(st: &mut NotchWindowState) {
     let live = st.shared.harness.status();
     let on = st.shared.config.read().shows_answers_on_screen();
+    if !on && std::mem::take(&mut st.captioned) {
+        buadive_cursor::clear_caption();
+    }
     let draft = live.draft_text.trim();
+    st.captioned |= on && !draft.is_empty();
     if on && !draft.is_empty() {
         if draft.len() != st.drafted {
             st.drafted = draft.len();
@@ -324,12 +334,15 @@ fn update_caption(st: &mut NotchWindowState) {
     if latest == st.caption && st.drafted == 0 {
         return;
     }
-    // A draft that ends without a new reply was withdrawn, so it is cleared.
+    // A draft that ends without a new reply was withdrawn.
     let new = latest.filter(|_| latest != st.caption);
     (st.caption, st.drafted) = (latest, 0);
     match new {
-        Some(_) => buadive_cursor::show_caption(text, buadive_cursor::reading_time(text)),
-        None => buadive_cursor::clear_caption(),
+        Some(_) => {
+            st.captioned = true;
+            buadive_cursor::show_caption(text, buadive_cursor::reading_time(text));
+        }
+        None => buadive_cursor::withdraw_caption(),
     }
 }
 

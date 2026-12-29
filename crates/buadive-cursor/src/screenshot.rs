@@ -582,7 +582,7 @@ pub(crate) use platform::{DESKTOP, display_at};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn capture_without(
-    _title: Option<&str>,
+    _without: &[&str],
     (x, y, w, h): (i32, i32, i32, i32),
     ow: i32,
     oh: i32,

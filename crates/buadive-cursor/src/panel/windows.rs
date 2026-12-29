@@ -74,6 +74,10 @@ impl Panel {
         present_layered(self.0, x, y, pixmap, opacity);
     }
 
+    pub fn present_scaled(&self, x: i32, y: i32, pixmap: &Pixmap, _scale: f32, opacity: f32) {
+        self.present(x, y, pixmap, opacity);
+    }
+
     pub fn raise(&self) {
         unsafe {
             let _ = SetWindowPos(
@@ -101,6 +105,11 @@ impl Drop for Panel {
             let _ = DestroyWindow(self.0);
         }
     }
+}
+
+/// Positions are already in pixels.
+pub(crate) fn main_scale() -> f32 {
+    1.
 }
 
 /// `(left, top, right, bottom)` of the monitor nearest to a point.

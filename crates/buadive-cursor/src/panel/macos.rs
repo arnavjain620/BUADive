@@ -27,6 +27,14 @@ thread_local! {
     static PANELS: RefCell<HashMap<u64, Retained<NSPanel>>> = RefCell::new(HashMap::new());
 }
 
+/// Panels on the screen: their number, and title.
+static SHOWING: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+
+/// The numbers of the panels on the screen that have one of these titles.
+pub(crate) fn showing(titles: &[&str]) -> Vec<u64> {
+    SHOWING.lock().iter().filter(|(_, title)| titles.contains(&title.as_str())).map(|(id, _)| *id).collect()
+}
+
 pub fn on_main(work: impl FnOnce(MainThreadMarker) + Send + 'static) {
     DispatchQueue::main().exec_async(move || {
         if let Some(mtm) = MainThreadMarker::new() {
@@ -193,7 +201,17 @@ impl Panel {
     pub fn raise(&self) {}
 
     pub fn set_visible(&self, visible: bool) {
-        self.with(move |panel| if visible { panel.orderFrontRegardless() } else { panel.orderOut(None) });
+        let id = self.id;
+        self.with(move |panel| {
+            let mut showing = SHOWING.lock();
+            showing.retain(|(other, _)| *other != id);
+            if visible {
+                panel.orderFrontRegardless();
+                showing.push((id, panel.title().to_string()));
+            } else {
+                panel.orderOut(None);
+            }
+        });
     }
 
     fn with(&self, work: impl FnOnce(&NSPanel) + Send + 'static) {
@@ -211,6 +229,7 @@ impl Drop for Panel {
     fn drop(&mut self) {
         let id = self.id;
         on_main(move |_| {
+            SHOWING.lock().retain(|(other, _)| *other != id);
             if let Some(panel) = PANELS.with_borrow_mut(|all| all.remove(&id)) {
                 panel.close();
             }

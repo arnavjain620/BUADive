@@ -35,10 +35,22 @@ pub struct ScreenMap {
     /// Totals above and left of each sample, so any area costs four lookups.
     detail: Vec<i64>,
     luma: Vec<i64>,
+    taken: Vec<Cells>,
 }
 
+/// Left, top, right and bottom, in samples.
+pub type Cells = (usize, usize, usize, usize);
+/// Counts as far busier than any content, so a place already in use is the last choice.
+const IN_USE: i64 = 100_000;
+
 impl ScreenMap {
+    #[cfg(any(test, target_os = "macos"))]
     pub fn new(bgra: &[u8], cols: usize, rows: usize) -> Option<Self> {
+        Self::with_taken(bgra, cols, rows, &[])
+    }
+
+    /// `taken` areas are already in use.
+    pub fn with_taken(bgra: &[u8], cols: usize, rows: usize, taken: &[Cells]) -> Option<Self> {
         if cols == 0 || rows == 0 || bgra.len() < cols * rows * 4 {
             return None;
         }
@@ -56,13 +68,14 @@ impl ScreenMap {
                 let down = (here - luma_at(x, (y + 1).min(rows - 1))).abs();
                 // Soft gradients count as blank, and one hard edge counts no more than text.
                 edges += (across + down - 8).clamp(0, 60);
+                if taken.iter().any(|t| (t.0..t.2).contains(&x) && (t.1..t.3).contains(&y)) { edges += IN_USE; }
                 light += here;
                 let at = (y + 1) * stride + x + 1;
                 detail[at] = detail[at - stride] + edges;
                 luma[at] = luma[at - stride] + light;
             }
         }
-        Some(Self { cols, rows, detail, luma })
+        Some(Self { cols, rows, detail, luma, taken: taken.to_vec() })
     }
 
     pub fn cols(&self) -> usize {
@@ -71,6 +84,16 @@ impl ScreenMap {
 
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    pub fn is_taken(&self, x: usize, y: usize, w: usize, h: usize) -> bool {
+        self.taken.iter().any(|t| x < t.2 && t.0 < x + w && y < t.3 && t.1 < y + h)
+    }
+
+    /// How much there is to see in an area.
+    #[cfg(target_os = "macos")]
+    pub fn detail(&self, x: usize, y: usize, w: usize, h: usize) -> i64 {
+        self.sum(&self.detail, x, y, w, h)
     }
 
     fn sum(&self, of: &[i64], x: usize, y: usize, w: usize, h: usize) -> i64 {

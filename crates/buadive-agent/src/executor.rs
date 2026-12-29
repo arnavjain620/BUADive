@@ -8,7 +8,7 @@ use buadive_cursor::{
     emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
     foreground_window_rect, format_som_legend, generate_arc_points, generate_ellipse_points,
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
-    mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
+    mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_fitted_annotations, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
@@ -2137,61 +2137,31 @@ impl ToolExecutor {
             }
 
             "annotate_screen" | "highlight" => {
-                let duration_ms = args
-                    .get("duration_ms")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(9000);
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let shot_tr = *self.last_shot.lock();
-                // If `name` was requested and isn't in the capped 82-node `last_snap` (e.g. GitHub
-                // right-sidebar "Releases"), do one fast <35ms deep live UIA lookup first!
+                // Controls past the snapshot's limit (e.g. GitHub's sidebar "Releases") are looked
+                // up live by name, which takes a few milliseconds each.
                 let mut enriched_snap: Option<UiSnapshot> = None;
-                let direct_name = args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(nm) = direct_name {
-                    let missing = last_snap.is_none_or(|s| s.find_node(None, Some(nm)).is_none());
-                    if missing && window != 0 {
-                        if let Ok(found) = self
-                            .uia
-                            .query_controls(
-                                window,
-                                vec![
-                                    "link".into(),
-                                    "btn".into(),
-                                    "text".into(),
-                                    "group".into(),
-                                    "item".into(),
-                                    "tab".into(),
-                                ],
-                                Some(nm.to_string()),
-                                12,
-                            )
-                            .await
-                        {
-                            if !found.is_empty() {
-                                let mut s = last_snap.cloned().unwrap_or_default();
-                                for n in found {
-                                    if !n.rect.is_empty() {
-                                        s.nodes.push(n);
-                                    }
-                                }
-                                enriched_snap = Some(s);
-                            }
+                let names = crate::marks::names(args);
+                if window != 0 {
+                    for name in names.iter().filter(|n| last_snap.is_none_or(|s| s.find_node(None, Some(n)).is_none())).take(8) {
+                        let roles = ["link", "btn", "text", "group", "item", "tab", "edit", "img"].map(String::from).to_vec();
+                        if let Ok(found) = self.uia.query_controls(window, roles, Some(name.clone()), 12).await {
+                            let snap = enriched_snap.get_or_insert_with(|| last_snap.cloned().unwrap_or_default());
+                            snap.nodes.extend(found.into_iter().filter(|n| !n.rect.is_empty()));
                         }
                     }
                 }
                 let snap_for_parse = enriched_snap.as_ref().or(last_snap);
-                let mut items = parse_annotation_args(args, snap_for_parse, shot_tr)?;
+                let crate::marks::Placed { mut items, mut rough, missed } = crate::marks::read(args, snap_for_parse, shot_tr)?;
+                let duration_ms = args.get("duration_ms").and_then(|v| v.as_u64())
+                    .unwrap_or_else(|| crate::marks::default_duration(&items));
 
                 // Precision UIA snap: when a visual highlight box carries a short UI label (like
                 // "Releases" or "Releases (6)") that was past the 82-node snapshot cap, query live
                 // UIA and snap the box to the exact real element rect if found nearby (<600px) so
                 // LLM mental-math or 480p-grid offsets drop to 0 pixels!
-                let used_explicit_uia = args.get("id").is_some() || direct_name.is_some();
-                if !used_explicit_uia && window != 0 && items.len() == 1 {
+                if args.get("id").is_none() && names.is_empty() && window != 0 && items.len() == 1 {
                     if let AnnotationItem::Box {
                         ref mut x,
                         ref mut y,
@@ -2245,35 +2215,40 @@ impl ToolExecutor {
                                     *y = best.rect.top - pad;
                                     *width = (best.rect.width() + pad * 2).max(28);
                                     *height = (best.rect.height() + pad * 2).max(24);
+                                    rough.clear();
                                 }
                             }
                         }
                     }
                 }
                 let anchor = items.first().and_then(|item| match item {
-                    AnnotationItem::Box { x, y, width, height, .. } => Some((x + width, y + height)),
+                    AnnotationItem::Box { x, y, width, height, .. }
+                    | AnnotationItem::Mark { x, y, width, height, .. } => Some((x + width, y + height)),
                     AnnotationItem::Label { x, y, .. } => Some((*x, y + 32)),
                     AnnotationItem::Arrow { to_x, to_y, .. } => Some((*to_x, *to_y)),
                     AnnotationItem::Circle { cx, cy, .. } => Some((*cx, *cy)),
                     AnnotationItem::Line { points, .. } => points.first().copied(),
                 });
                 cue(anchor, "", false)?;
-                let count = show_screen_annotations(items, duration_ms, append)?;
-                summary = format!("Highlighted {} item(s) on screen", count);
-                output = if duration_ms == 0 {
-                    format!("Drew {} persistent click-through annotation(s) on screen.", count)
-                } else {
-                    format!(
-                        "Drew {} click-through annotation(s) on screen (auto-fades in {}s).",
-                        count,
-                        (duration_ms + 500) / 1000
-                    )
-                };
+                let count = show_fitted_annotations(items, rough, duration_ms, append)?;
+                summary = format!("Marked {} item(s) on screen", count);
+                output = format!("Drew {count} mark(s) on screen");
+                match duration_ms {
+                    0 => output.push_str(" until cleared."),
+                    ms => output.push_str(&format!(" for {}s.", (ms + 500) / 1000)),
+                }
+                if !missed.is_empty() {
+                    output.push_str(&format!(" NOT drawn: {}.", missed.join("; ")));
+                }
             }
 
             "clear_annotations" => {
                 clear_screen_annotations()?;
                 self.numbers.clear();
+                #[cfg(unix)]
+                if args.get("answers").and_then(|v| v.as_bool()) == Some(true) {
+                    buadive_cursor::clear_caption();
+                }
                 summary = "Cleared screen annotations".into();
                 output = "Cleared all on-screen highlights and drawings.".into();
             }
@@ -3935,269 +3910,9 @@ fn extract_annotation_uia_keyword(label: &str) -> Option<String> {
     }
 }
 
-fn parse_single_annotation(
-    obj: &Value,
-    last_snap: Option<&UiSnapshot>,
-    default_color: Option<&str>,
-    default_label: Option<&str>,
-    shot_tr: Option<ShotTransform>,
-) -> Option<Vec<AnnotationItem>> {
-    let color = obj
-        .get("color")
-        .and_then(|v| v.as_str())
-        .or(default_color)
-        .map(|s| s.to_string());
-    let label = obj
-        .get("label")
-        .or_else(|| obj.get("text"))
-        .and_then(|v| v.as_str())
-        .or(default_label)
-        .map(|s| s.to_string());
-    let kind = obj
-        .get("type")
-        .or_else(|| obj.get("shape"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("box")
-        .to_ascii_lowercase();
-
-    // Auto-resolve UIA element id / name into exact screen bounding box + optional pointer arrow!
-    let id = obj.get("id").and_then(|v| v.as_str());
-    let name = obj.get("name").and_then(|v| v.as_str());
-    if id.is_some() || name.is_some() {
-        if let Some(node) = last_snap.and_then(|s| s.find_node(id, name)) {
-            let pad = 6;
-            let x = node.rect.left - pad;
-            let y = node.rect.top - pad;
-            let w = (node.rect.width() + pad * 2).max(24);
-            let h = (node.rect.height() + pad * 2).max(20);
-            let lbl = label.or_else(|| {
-                (!node.name.is_empty()).then(|| node.name.clone())
-            });
-            let mut out = Vec::new();
-            if kind == "circle" || kind == "oval" {
-                out.push(AnnotationItem::Circle {
-                    cx: x + w / 2,
-                    cy: y + h / 2,
-                    rx: (w / 2).max(16),
-                    ry: Some((h / 2).max(14)),
-                    color: color.clone(),
-                    label: lbl,
-                });
-            } else {
-                out.push(AnnotationItem::Box {
-                    x,
-                    y,
-                    width: w,
-                    height: h,
-                    color: color.clone(),
-                    label: lbl,
-                    fill_alpha: None,
-                });
-            }
-            if obj.get("arrow").and_then(|v| v.as_bool()).unwrap_or(false) {
-                out.push(AnnotationItem::Arrow {
-                    from_x: x - 68,
-                    from_y: y - 34,
-                    to_x: x - 4,
-                    to_y: y + h / 2,
-                    color,
-                    label: None,
-                });
-            }
-            return Some(out);
-        }
-    }
-
-    match kind.as_str() {
-        "arrow" => Some(vec![AnnotationItem::Arrow {
-            from_x: obj.get("from_x").or_else(|| obj.get("x1"))?.as_i64()? as i32,
-            from_y: obj.get("from_y").or_else(|| obj.get("y1"))?.as_i64()? as i32,
-            to_x: obj.get("to_x").or_else(|| obj.get("x2"))?.as_i64()? as i32,
-            to_y: obj.get("to_y").or_else(|| obj.get("y2"))?.as_i64()? as i32,
-            color,
-            label,
-        }]),
-        "circle" | "oval" | "ellipse" => Some(vec![AnnotationItem::Circle {
-            cx: obj.get("cx").or_else(|| obj.get("x"))?.as_i64()? as i32,
-            cy: obj.get("cy").or_else(|| obj.get("y"))?.as_i64()? as i32,
-            rx: obj.get("rx").or_else(|| obj.get("r")).or_else(|| obj.get("radius"))?.as_i64()? as i32,
-            ry: obj.get("ry").and_then(|v| v.as_i64()).map(|v| v as i32),
-            color,
-            label,
-        }]),
-        "line" | "polyline" | "stroke" | "freehand" => {
-            let pts = obj.get("points").map(parse_points_array).unwrap_or_default();
-            if pts.len() < 2 {
-                return None;
-            }
-            Some(vec![AnnotationItem::Line {
-                points: pts,
-                color,
-                width: obj.get("width").and_then(|v| v.as_f64()).map(|v| v as f32),
-            }])
-        }
-        "label" | "text" | "callout" => Some(vec![AnnotationItem::Label {
-            x: obj.get("x")?.as_i64()? as i32,
-            y: obj.get("y")?.as_i64()? as i32,
-            text: label?,
-            color,
-        }]),
-        _ => {
-            // 1. Exact zero-math image-pixel rectangle `img_rect: [ix1, iy1, ix2, iy2]` or `ix, iy`!
-            if let Some(tr) = shot_tr {
-                if let Some(ir) = obj
-                    .get("img_rect")
-                    .or_else(|| obj.get("image_rect"))
-                    .and_then(|v| v.as_array())
-                    .filter(|a| a.len() == 4)
-                {
-                    let (x, y, w, h) = tr.to_screen_rect(
-                        ir[0].as_f64()?,
-                        ir[1].as_f64()?,
-                        ir[2].as_f64()?,
-                        ir[3].as_f64()?,
-                    );
-                    return Some(vec![AnnotationItem::Box {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                        color,
-                        label,
-                        fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
-                    }]);
-                }
-                if let (Some(ix), Some(iy)) = (
-                    obj.get("ix").and_then(|v| v.as_f64()),
-                    obj.get("iy").and_then(|v| v.as_f64()),
-                ) {
-                    let (x, y, w, h) = match (
-                        obj.get("iw").or_else(|| obj.get("width")).or_else(|| obj.get("w")).and_then(|v| v.as_f64()),
-                        obj.get("ih").or_else(|| obj.get("height")).or_else(|| obj.get("h")).and_then(|v| v.as_f64()),
-                    ) {
-                        (Some(iw), Some(ih)) => tr.to_screen_rect(ix, iy, ix + iw, iy + ih),
-                        _ => {
-                            let (sx, sy) = tr.to_screen_point(ix, iy);
-                            (sx - 60, sy - 24, 120, 48)
-                        }
-                    };
-                    return Some(vec![AnnotationItem::Box {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                        color,
-                        label,
-                        fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
-                    }]);
-                }
-            }
-            // 2. Screen-space `[x1, y1, x2, y2]` under `rect` / `bbox` / `bounds` (common on Gemini models!)
-            if let Some(rect_arr) = obj
-                .get("rect")
-                .or_else(|| obj.get("bbox"))
-                .or_else(|| obj.get("bounds"))
-                .and_then(|v| v.as_array())
-                .filter(|a| a.len() == 4)
-            {
-                let x1 = rect_arr[0].as_i64()? as i32;
-                let y1 = rect_arr[1].as_i64()? as i32;
-                let x2 = rect_arr[2].as_i64()? as i32;
-                let y2 = rect_arr[3].as_i64()? as i32;
-                return Some(vec![AnnotationItem::Box {
-                    x: x1.min(x2),
-                    y: y1.min(y2),
-                    width: (x2 - x1).abs().max(12),
-                    height: (y2 - y1).abs().max(12),
-                    color,
-                    label,
-                    fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
-                }]);
-            }
-            let x = obj.get("x")?.as_i64()? as i32;
-            let y = obj.get("y")?.as_i64()? as i32;
-            let (bx, by, w, h) = match (
-                obj.get("width").or_else(|| obj.get("w")).and_then(|v| v.as_i64()),
-                obj.get("height").or_else(|| obj.get("h")).and_then(|v| v.as_i64()),
-            ) {
-                (Some(w), Some(h)) => (x, y, (w as i32).max(12), (h as i32).max(12)),
-                _ => {
-                    // Graceful point-highlight default when model passes `{x, y, label}` without w/h
-                    let dw = 110;
-                    let dh = 42;
-                    (x - dw / 2, y - dh / 2, dw, dh)
-                }
-            };
-            Some(vec![AnnotationItem::Box {
-                x: bx,
-                y: by,
-                width: w,
-                height: h,
-                color,
-                label,
-                fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
-            }])
-        }
-    }
-}
-
-fn parse_annotation_args(
-    args: &Value,
-    last_snap: Option<&UiSnapshot>,
-    shot_tr: Option<ShotTransform>,
-) -> Result<Vec<AnnotationItem>> {
-    let mut out = Vec::new();
-    let explicit_coords_used = args.get("id").is_none() && args.get("name").is_none();
-    let top_color = args.get("color").and_then(|v| v.as_str());
-    let top_label = args
-        .get("label")
-        .or_else(|| args.get("text"))
-        .and_then(|v| v.as_str());
-    if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
-        for item in items {
-            if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label, shot_tr) {
-                out.extend(parsed);
-            }
-        }
-    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None, shot_tr) {
-        out.extend(parsed);
-    }
-    if out.is_empty() {
-        return Err(anyhow!(
-            "annotate_screen requires 'id'/'name' (UIA target), explicit box/circle/arrow/line/label args, or 'items' array"
-        ));
-    }
-    // Catch unconverted 480p/360p screenshot pixel coords on multi-monitor setups (e.g. y=55 when
-    // active window is on an upper monitor at y=-2171..-61) so highlights ALWAYS land on the target!
-    if explicit_coords_used {
-        if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
-            let margin = 140;
-            for item in &out {
-                let pt = match item {
-                    AnnotationItem::Box { x, y, width, height, .. } => (*x + *width / 2, *y + *height / 2),
-                    AnnotationItem::Circle { cx, cy, .. } => (*cx, *cy),
-                    AnnotationItem::Label { x, y, .. } => (*x, *y),
-                    AnnotationItem::Arrow { to_x, to_y, .. } => (*to_x, *to_y),
-                    AnnotationItem::Line { points, .. } => points.first().copied().unwrap_or((win.left, win.top)),
-                };
-                let dropped_y_sign = win.bottom < 0 && pt.1 > 0;
-                let dropped_x_sign = win.right < 0 && pt.0 > 0;
-                if dropped_y_sign
-                    || dropped_x_sign
-                    || pt.0 < win.left - margin
-                    || pt.0 > win.right + margin
-                    || pt.1 < win.top - margin
-                    || pt.1 > win.bottom + margin
-                {
-                    return Err(anyhow!(
-                        "annotate_screen coord ({},{}) is outside active window [{},{}..{},{}] — convert screenshot (ix,iy) pixels to real screen coords using the screenshot formula (or pass UIA id/name)!",
-                        pt.0, pt.1, win.left, win.top, win.right, win.bottom
-                    ));
-                }
-            }
-        }
-    }
-    Ok(out)
+#[cfg(test)]
+fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>, shot: Option<ShotTransform>) -> Result<Vec<AnnotationItem>> {
+    Ok(crate::marks::read(args, last_snap, shot)?.items)
 }
 
 #[derive(Debug, Clone)]
