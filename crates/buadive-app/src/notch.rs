@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap,
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
     Stroke, Transform,
 };
 #[cfg(windows)]
@@ -167,7 +167,7 @@ fn state_slot() -> &'static Arc<parking_lot::Mutex<Option<NotchWindowState>>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-use tiny_skia::{FilterQuality, PixmapPaint};
+use tiny_skia::FilterQuality;
 
 #[cfg(not(target_os = "macos"))]
 fn bua_logo_pixmap() -> &'static Pixmap {
