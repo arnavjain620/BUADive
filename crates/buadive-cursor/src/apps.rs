@@ -145,10 +145,12 @@ impl AppCatalog {
             let allowed = low.starts_with("https://")
                 || low.starts_with("http://")
                 || low.starts_with("mailto:")
-                || low.starts_with("ms-settings:");
+                || low.starts_with("ms-settings:")
+                // The Mac counterpart of ms-settings: opens a page of System Settings.
+                || cfg!(target_os = "macos") && low.starts_with("x-apple.systempreferences:");
             if !allowed {
                 return Err(anyhow!(
-                    "Blocked unsafe URL scheme in '{}' (only http/https/mailto/ms-settings allowed)",
+                    "Blocked unsafe URL scheme in '{}' (only http/https/mailto and system settings allowed)",
                     trimmed
                 ));
             }

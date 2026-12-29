@@ -916,6 +916,24 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_what_is_left_may_follow_the_steps() {
+        let reply = r#"{"steps":[{"tool":"list_apps","args":{}},{"tool":"inspect","args":{}}],"thought":"left: add the event; send the summary"}"#;
+        for mut parser in [StreamingActionParser::steps_first(), StreamingActionParser::new()] {
+            let mut events = Vec::new();
+            for piece in reply.as_bytes().chunks(7) {
+                events.extend(parser.push_chunk(std::str::from_utf8(piece).unwrap()));
+            }
+            events.extend(parser.finish());
+            assert_eq!(events.iter().filter(|e| matches!(e, StreamParseEvent::Action(_))).count(), 2);
+            assert!(!parser.has_failed());
+        }
+        let Ok(crate::AgentDecision::Steps { thought, steps }) = crate::extract_decision(reply) else {
+            panic!("the reply is a batch");
+        };
+        assert_eq!((thought.as_deref(), steps.len()), (Some("left: add the event; send the summary"), 2));
+    }
+
+    #[test]
     fn cli_never_dispatches_from_a_thought_example_or_sparse_plan() {
         for response in [
             r#"{"thought":"plan","steps":[{"tool":"list_apps","args":{}}]}"#,

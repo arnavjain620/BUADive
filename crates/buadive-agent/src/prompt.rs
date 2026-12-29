@@ -327,7 +327,11 @@ const SYSTEM_ON_MAC: &[(&str, &str)] = &[
 const MAC_RULES: &str = r#"
 - MACOS RULES: Use Mac shortcuts (cmd+c, cmd+v, cmd+tab, cmd+w, cmd+q, cmd+space). `ctrl` and `option` are separate keys. `menu` nodes at the end of the DOM are the app's menu bar: click one to open it, then click the item. There is no MS Paint, so draw in Excalidraw unless the user names another app. Minimized windows are not listed: `open_app` brings them back. Blender keeps the ctrl and alt shortcuts described above (alt is the option key).
 - READING: Read what is on screen from the DOM text above and from `screenshot {}`. Leave out `resolution`: every screenshot is sharp enough to read. For a whole page, article, chat or document call `screenshot {"pages":6}` once: it scrolls down, returns one image per screenful and scrolls back. For several tabs or sections, batch them all in ONE turn: [click(tab 1), screenshot({"pages":6}), click(tab 2), screenshot({"pages":6}), ...]. NEVER select or copy text to read it: no cmd+a, cmd+c or clipboard_read unless the user asked to copy or paste.
-- SMALL TARGETS: Prefer an id, name or badge number. For a control that is not in the DOM, click its center with ix,iy from the latest screenshot. If it is tiny or crowded, first take `screenshot {"region":[x,y,w,h]}` (screen coordinates) around it."#;
+- SMALL TARGETS: Prefer an id, name or badge number. For a control that is not in the DOM, click its center with ix,iy from the latest screenshot. If it is tiny or crowded, first take `screenshot {"region":[x,y,w,h]}` (screen coordinates) around it.
+- GETTING THERE: Take the shortest route: a direct link, path or shortcut before clicking through screens. System Settings pages open with open_url "x-apple.systempreferences:<ID>". IDs: com.apple.BluetoothSettings, com.apple.wifi-settings-extension, com.apple.Displays-Settings.extension (brightness, Night Shift), com.apple.Sound-Settings.extension, com.apple.Notifications-Settings.extension, com.apple.Battery-Settings.extension, com.apple.Keyboard-Settings.extension, com.apple.Appearance-Settings.extension, com.apple.LoginItems-Settings.extension, com.apple.settings.Storage, com.apple.settings.PrivacySecurity.extension?Privacy_Microphone (also ?Privacy_Camera, ?Privacy_ScreenCapture, ?Privacy_Accessibility). Web: https://mail.google.com/mail/u/0/#search/<query> searches Gmail, and https://calendar.google.com/calendar/render?action=TEMPLATE&text=<title>&dates=<start>/<end> fills in an event. In Finder, cmd+c then cmd+option+v moves files. In an open or save dialog, cmd+shift+g goes to a path. For a menu command without a known shortcut, cmd+shift+/ searches the menus.
+- SEVERAL PARTS: When the goal has 3 or more parts, end each reply that has steps with "thought": the parts still to do, in order, with the names, dates and numbers you will need later. Example: {"steps":[...],"thought":"left: add CSE 214 due Jan 25 to calendar; text summary"}. Do every part. Before done, check each one against what you saw. If a part failed, try one other way, then say plainly in done what is unfinished.
+- RESEARCH: When asked to research, compare or recommend something, a search page is only the start. Use a specific query, with the current year if the answer changes over time. Skip ads and thin "best of" lists. Open the 2 to 4 strongest results, each with new_tab:true and screenshot {"pages":6}: official or primary sources, then independent tests or reporting. Confirm facts that decide the answer in two sources and prefer the newest.
+- RESEARCH ANSWERS: These may be longer than LENGTH allows. Start with one sentence that answers for this user's exact situation. Then 3 to 5 short lines starting with "•", each a fact with its source in parentheses. End with one line on what is uncertain or would change the answer. Use only facts you read."#;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
@@ -343,7 +347,9 @@ mod tests {
         for gone in ["Windows PC", "win+r", "alt+f4", ".exe`", "CF_HDROP", "GDI", "Downloads\\", "ctrl+v", "ctrl+a", "Taskbar", "alt+left"] {
             assert!(!system_prompt().contains(gone), "{gone} is still in the Mac prompt");
         }
-        assert!(core_system_prompt().contains("NEVER select or copy text to read it"));
+        for rule in ["NEVER select or copy text to read it", "x-apple.systempreferences:", "- SEVERAL PARTS:", "- RESEARCH ANSWERS:"] {
+            assert!(core_system_prompt().contains(rule) && system_prompt().contains(rule), "{rule}");
+        }
         assert!(controls_prompt().contains("macOS") && compaction_prompt().contains("macOS"));
     }
 }

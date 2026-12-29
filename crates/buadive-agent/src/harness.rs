@@ -767,6 +767,8 @@ impl AgentHarness {
         let mut planned_ahead = false;
         let mut drawing_turns = 0;
         let mut strong_plan = String::new();
+        // What the model last listed as unfinished, for a new session that can't see its replies.
+        let mut parts_left = String::new();
         let app_notes = buadive_core::AppNotesStore::load();
         'planning: loop {
             if cfg.model.trim().is_empty() {
@@ -2507,6 +2509,9 @@ impl AgentHarness {
             }
             if !pending.is_empty() {
                 turn_prompt.push_str("[TASK STACK] Work only on the active goal. Earlier tasks are paused. Return done for this goal only and the runtime will resume them.\n");
+            }
+            if needs_session && !parts_left.is_empty() {
+                turn_prompt.push_str(&format!("[YOUR LAST LIST, unless the goal changed]: {parts_left}\n"));
             }
             if needs_session && !strong_plan.is_empty() {
                 turn_prompt.push_str(&format!("[PLAN FROM A STRONGER MODEL]: {strong_plan}\n"));
@@ -4369,6 +4374,9 @@ impl AgentHarness {
                     if let Some(th) = thought {
                         if plans_ahead {
                             strong_plan = th.clone();
+                        }
+                        if th.starts_with("left:") {
+                            parts_left = th.clone();
                         }
                         self.live_status.write().thinking_text = th.clone();
                         self.traces.push_event(
