@@ -61,6 +61,14 @@ impl ScreenResolution {
         }
     }
 
+    /// The size to use for a picture that a cloud model reads or clicks on. Below about 960x540 a
+    /// 14 pt label is only a few pixels tall, so text is guessed and small targets are missed.
+    /// 1280x720 is within every current model's limit and costs about 1,200 tokens.
+    pub fn for_model(self) -> Self {
+        // The Linux game loops choose small frames on purpose.
+        if cfg!(target_os = "linux") { self } else { ScreenResolution::P720 }
+    }
+
     pub fn max_dims(&self) -> (u32, u32) {
         match self {
             ScreenResolution::P96 => (170, 96),

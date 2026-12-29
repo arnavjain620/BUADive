@@ -48,27 +48,28 @@ class TestWorker(unittest.TestCase):
 
     def test_rejects_malformed_messages(self):
         for wire in [b"F", struct.pack("<cI", b"P", 2), struct.pack("<cI", b"F", worker.LIMIT+1),
-                     struct.pack("<cI", b"X", 0), struct.pack("<cI", b"R", 1)]:
+                     struct.pack("<cI", b"X", 0), struct.pack("<cI", b"R", 1), struct.pack("<cI", b"W", 1)]:
             with self.assertRaises(ValueError):
                 worker.serve(None, io.BytesIO(wire), io.BytesIO())
 
-    def test_final_pass_includes_partial_and_tail_then_resets(self):
+    def test_previews_grow_and_final_pass_includes_the_tail_then_resets(self):
         from types import SimpleNamespace as NS
-        class Stream:
-            def __enter__(self): return self
-            def __exit__(self, *args): self.closed = True
-            def add_audio(self, data): self.result = NS(text=str(len(data)))
-        stream = Stream()
         d = worker.Decoder.__new__(worker.Decoder)
-        d.stream, d.audio = None, bytearray()
-        d.samples = lambda data: bytes(data[::4])
-        d.model = NS(transcribe_stream=lambda **kw: stream, preprocessor_config=None,
-                     generate=lambda mel: [NS(text=str(len(mel)))])
+        d.audio = bytearray()
+        d.reset()
+        d.mx, d.np = NS(array=lambda a: a), NS(frombuffer=lambda b, dtype: NS(copy=lambda: b[::4]))
+        d.model = NS(preprocessor_config=None, generate=lambda mel: [NS(text=f"{len(mel)}.")])
         d.mel = lambda data, _: data
-        self.assertEqual(d.process(b"P", bytes(7680 * 4)), "7680")
-        self.assertEqual(d.process(b"F", bytes(500 * 4)), "8180")
-        self.assertTrue(stream.closed)
-        self.assertEqual(d.process(b"F", bytes(2000 * 4)), "2000")
-        d.process(b"P", bytes(7680 * 4))
+        block = bytes(7680 * 4)
+        self.assertEqual(d.process(b"P", block), "7680")
+        d.cost = 0.0
+        self.assertEqual(d.process(b"P", block), "15360", "a preview covers all of the audio")
+        d.cost = 10.0
+        self.assertEqual(d.process(b"P", block), "15360", "a slow Mac keeps the last preview")
+        self.assertEqual(d.process(b"F", bytes(500 * 4)), "23540.", "the final pass never skips audio")
+        self.assertEqual(d.process(b"F", bytes(2000 * 4)), "2000.")
+        d.process(b"P", block)
+        self.assertEqual(d.process(b"W", b""), "")
+        self.assertEqual(len(d.audio), len(block), "waking the model keeps what was heard")
         d.process(b"R", b"")
         self.assertEqual(d.process(b"F", b""), "")

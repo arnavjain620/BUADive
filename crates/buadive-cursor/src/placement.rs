@@ -65,6 +65,14 @@ impl ScreenMap {
         Some(Self { cols, rows, detail, luma })
     }
 
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
     fn sum(&self, of: &[i64], x: usize, y: usize, w: usize, h: usize) -> i64 {
         let at = |x: usize, y: usize| of[y * (self.cols + 1) + x];
         at(x + w, y + h) - at(x, y + h) - at(x + w, y) + at(x, y)

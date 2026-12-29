@@ -13,7 +13,14 @@ const SIZE: f32 = 18.;
 const LINE: f32 = 25.;
 /// Column widths to try. Narrow ones fit beside a page.
 const WIDTHS: [f32; 3] = [400., 320., 250.];
+/// Lines in one column. A longer answer continues in the next column, then on another page.
 const MAX_LINES: usize = 20;
+/// Space between columns.
+const GAP: f32 = 28.;
+/// Clear space kept at the sides and the bottom of the screen.
+const MARGIN: f32 = 24.;
+/// Ends a page that another one follows.
+const MORE: &str = "Continues…";
 /// Lines set aside while the length of an answer is still unknown, if there is space for them.
 const ROOMS: [usize; 2] = [9, 4];
 const EDGE: f32 = 6.;
@@ -31,7 +38,7 @@ enum Message {
 
 /// Long enough to read, including the time to notice it.
 pub fn reading_time(text: &str) -> Duration {
-    Duration::from_millis((5000 + 380 * text.split_whitespace().count() as u64).clamp(8000, 45_000))
+    Duration::from_millis((5000 + 380 * text.split_whitespace().count() as u64).clamp(8000, 240_000))
 }
 
 /// Writes click-through text word by word on the emptiest part of the main display, moving if that
@@ -69,7 +76,9 @@ const RECHECK: Duration = Duration::from_millis(500);
 struct Spot {
     x: i32,
     y: i32,
+    /// Width of one column, and how many lines fit in it.
     width: f32,
+    rows: usize,
     light: bool,
     /// Nowhere is blank enough, so the words need shading behind them.
     busy: bool,
@@ -77,13 +86,22 @@ struct Spot {
 
 struct Shown {
     text: String,
+    /// The whole answer, and the part of it on the current page.
+    all: Vec<String>,
     lines: Vec<String>,
+    /// Index in `all` of the first line on this page.
+    first: usize,
+    /// The most lines a page can hold.
+    limit: usize,
+    /// When the next page replaces this one.
+    turn: Option<Instant>,
     /// How long it stays once written out. `None` while more text may arrive.
     stay: Option<Duration>,
     /// Words written so far.
     words: usize,
     wrote: Instant,
     pixmap: Pixmap,
+    scale: f32,
     /// Lines the pixmap has room for.
     room: usize,
     spot: Spot,
@@ -98,19 +116,30 @@ impl Shown {
     fn new(text: String, stay: Option<Duration>) -> Option<Self> {
         let (spot, room) = place(&text, stay.is_none(), None)?;
         let now = Instant::now();
+        let all = wrap(&text, inter(true), spot.width);
+        let limit = capacity(spot.width, spot.rows, screen_width());
+        let (pixmap, scale) = blank(spot, room)?;
         Some(Self {
-            lines: wrap(&text, inter(true), spot.width),
-            pixmap: blank(spot.width, room)?,
-            text, spot, stay, room, words: 0, wrote: now, unsettled: false, checked: now, since: now, end: None,
+            lines: page(&all, 0, limit), first: 0, turn: None,
+            all, limit, pixmap, scale, text, spot, stay, room, words: 0, wrote: now,
+            unsettled: false, checked: now, since: now, end: None,
         })
     }
 
     fn update(&mut self, text: String, stay: Option<Duration>) {
-        let lines = wrap(&text, inter(true), self.spot.width);
+        let all = wrap(&text, inter(true), self.spot.width);
+        if !continues(&self.all, &all) && self.first > 0 {
+            // The text on earlier pages is no longer the same, so start again.
+            (self.first, self.words, self.turn) = (0, 0, None);
+        }
+        let lines = page(&all, self.first, self.limit);
         let changed = !continues(&self.lines, &lines);
-        (self.text, self.lines, self.stay, self.end) = (text, lines, stay, None);
+        (self.text, self.all, self.lines, self.stay, self.end) = (text, all, lines, stay, None);
+        self.words = self.words.min(self.total());
         if self.lines.len() > self.room {
-            self.room = (self.lines.len() + 2).min(MAX_LINES);
+            self.room = (self.lines.len() + 2).min(self.limit);
+            // A new column may not fit beside the first one here.
+            self.spot = inside(self.spot, self.room, screen());
             // It may now reach content below, so look for a better place right away.
             (self.checked, self.unsettled) = (Instant::now() - RECHECK, true);
             self.redraw();
@@ -119,9 +148,33 @@ impl Shown {
         }
     }
 
+    /// Whether the answer needs more than one page.
+    fn paged(&self) -> bool {
+        self.all.len() > self.limit
+    }
+
+    /// Shows the next page once this one was written out and there was time to read it.
+    fn turn_page(&mut self) {
+        if self.first + self.limit >= self.all.len() || self.words < self.total() {
+            return;
+        }
+        match self.turn {
+            None => self.turn = Some(Instant::now() + reading_time(&self.lines.join(" "))),
+            Some(at) if Instant::now() >= at => {
+                self.first += self.limit - 1;
+                self.lines = page(&self.all, self.first, self.limit);
+                (self.words, self.turn) = (0, None);
+                self.redraw();
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Looks for a better place. Returns true if the text moved.
     fn check(&mut self) -> bool {
         self.checked = Instant::now();
+        // Pages fill most of the screen, and moving would change which words are on them.
+        if self.paged() { return false; }
         // Once the answer is complete, only the lines it uses matter.
         let room = if self.stay.is_some() { self.lines.len() } else { self.room };
         let Some((spot, room)) = place(&self.text, self.stay.is_none(), Some((self.spot, room))) else { return false };
@@ -129,7 +182,10 @@ impl Shown {
         let moves = better && self.unsettled;
         if moves {
             (self.spot, self.room, self.since) = (spot, room, Instant::now());
-            self.lines = wrap(&self.text, inter(true), spot.width);
+            self.all = wrap(&self.text, inter(true), spot.width);
+            self.limit = capacity(spot.width, spot.rows, screen_width());
+            self.lines = page(&self.all, 0, self.limit);
+            self.words = self.words.min(self.total());
             self.redraw();
         }
         self.unsettled = better && !moves;
@@ -141,9 +197,9 @@ impl Shown {
     }
 
     fn redraw(&mut self) {
-        if let Some(pixmap) = blank(self.spot.width, self.room) {
-            self.pixmap = pixmap;
-            draw(&mut self.pixmap, &self.lines, 0..self.words, self.spot);
+        if let Some((pixmap, scale)) = blank(self.spot, self.room) {
+            (self.pixmap, self.scale) = (pixmap, scale);
+            draw(&mut self.pixmap, scale, &self.lines, 0..self.words, self.spot);
         }
     }
 
@@ -151,7 +207,10 @@ impl Shown {
     fn write(&mut self) -> bool {
         let waiting = self.total().saturating_sub(self.words);
         if waiting == 0 {
-            if self.end.is_none() && let Some(stay) = self.stay {
+            let last = self.first + self.lines.len() >= self.all.len();
+            if last && self.end.is_none() && let Some(stay) = self.stay {
+                // Earlier pages had their own time.
+                let stay = if self.first > 0 { reading_time(&self.lines.join(" ")) } else { stay };
                 self.end = Some(Instant::now() + stay);
             }
             return false;
@@ -160,7 +219,7 @@ impl Shown {
             return false;
         }
         let next = self.words + 1 + waiting / 12;
-        draw(&mut self.pixmap, &self.lines, self.words..next, self.spot);
+        draw(&mut self.pixmap, self.scale, &self.lines, self.words..next, self.spot);
         (self.words, self.wrote) = (next.min(self.total()), Instant::now());
         true
     }
@@ -168,6 +227,45 @@ impl Shown {
 
 fn screen() -> (i32, i32, i32, i32) {
     monitor_at(0, 0).unwrap_or((0, 0, 1280, 720))
+}
+
+fn screen_width() -> i32 {
+    let (left, _, right, _) = screen();
+    right - left
+}
+
+/// Lines that fit in one column on a screen of this height, below the notch.
+fn rows(height: i32) -> usize {
+    let free = (height - NOTCH) as f32 - MARGIN * 2. - EDGE * 2.;
+    ((free / LINE) as usize).clamp(4, MAX_LINES)
+}
+
+/// Lines that fit on the screen at once, in as many columns as there is space for.
+fn capacity(width: f32, rows: usize, screen: i32) -> usize {
+    // The last points are for rounding to whole samples.
+    let free = screen as f32 - MARGIN * 2. - EDGE * 2. - CELL as f32 * 2.;
+    (((free + GAP) / (width + GAP)) as usize).max(1) * rows
+}
+
+/// The lines of one page. All but the last page end with `MORE`, and the next page starts `limit - 1` lines later.
+fn page(all: &[String], first: usize, limit: usize) -> Vec<String> {
+    let rest = &all[first.min(all.len())..];
+    if rest.len() <= limit {
+        return rest.to_vec();
+    }
+    let mut lines = rest[..limit - 1].to_vec();
+    lines.push(MORE.to_owned());
+    lines
+}
+
+/// Moves a spot so that all of its columns are on the screen.
+fn inside(spot: Spot, room: usize, (left, top, right, bottom): (i32, i32, i32, i32)) -> Spot {
+    let ((w, h), edge) = (size(spot.width, spot.rows, room), MARGIN as i32);
+    Spot {
+        x: spot.x.min(right - w.ceil() as i32 - edge).max(left + edge),
+        y: spot.y.min(bottom - h.ceil() as i32 - edge).max(top + NOTCH),
+        ..spot
+    }
 }
 
 /// True if `new` only adds words after `old`, so what is already written can stay.
@@ -190,7 +288,7 @@ fn run(rx: mpsc::Receiver<Message>) {
     let mut opacity = 0.;
     loop {
         let busy = shown.as_ref().is_some_and(|s| {
-            opacity < 1. || s.words < s.total() || s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
+            opacity < 1. || s.words < s.total() || s.turn.is_none() && s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
         });
         let wait = if busy { 16 } else if shown.is_some() { 50 } else { 150 };
         let (text, stay) = match rx.recv_timeout(Duration::from_millis(wait)) {
@@ -237,11 +335,13 @@ fn run(rx: mpsc::Receiver<Message>) {
                 opacity = 0.;
             }
         }
-        let wrote = s.write();
+        let page = s.first;
+        s.turn_page();
+        let wrote = s.write() || s.first != page;
         let next = (s.since.elapsed().as_secs_f32() / FADE).min(left / FADE).clamp(0.02, 1.);
         if next != opacity || wrote {
             opacity = next;
-            panel.present_scaled(s.spot.x, s.spot.y, &s.pixmap, s.pixmap.width() as f32 / size(s.spot.width, 1).0, opacity);
+            panel.present_scaled(s.spot.x, s.spot.y, &s.pixmap, s.scale, opacity);
             if !visible {
                 panel.set_visible(true);
                 visible = true;
@@ -261,10 +361,11 @@ fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(
     let Some(map) = map else {
         // The screen can't be read.
         return current.or_else(|| {
-            let room = wrap(text, inter(true), WIDTHS[0]).len();
-            let (w, h) = size(WIDTHS[0], room);
+            let rows = rows(bottom - top);
+            let room = wrap(text, inter(true), WIDTHS[0]).len().min(capacity(WIDTHS[0], rows, right - left));
+            let (w, h) = size(WIDTHS[0], rows, room);
             let (x, y) = (left + (right - left - w as i32) / 2, top + ((bottom - top - h as i32) / 3).max(NOTCH));
-            (room > 0).then_some((Spot { x, y, width: WIDTHS[0], light: false, busy: true }, room))
+            (room > 0).then_some((Spot { x, y, width: WIDTHS[0], rows, light: false, busy: true }, room))
         });
     };
     pick(&map, text, arriving, current.map(|(s, room)| (Spot { x: s.x - left, y: s.y - top, ..s }, room)))
@@ -272,8 +373,9 @@ fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(
 }
 
 fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
+    let (screen, rows) = (map.cols() as i32 * CELL, rows(map.rows() as i32 * CELL));
     let cells = |width, room| {
-        let (w, h) = size(width, room);
+        let (w, h) = size(width, rows, room);
         ((w as i32 / CELL + 1) as usize, (h as i32 / CELL + 1) as usize)
     };
     let now = current.and_then(|(s, room)| {
@@ -292,10 +394,11 @@ fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usiz
     let mut best: Option<(f32, usize, crate::placement::Area)> = None;
     for spare in if arriving { &ROOMS[..] } else { &[0][..] } {
         for width in WIDTHS {
-            let lines = wrap(text, inter(true), width).len();
+            let limit = capacity(width, rows, screen);
+            let lines = wrap(text, inter(true), width).len().min(limit);
             if lines == 0 { return None; }
             // An answer still arriving keeps some space for its next lines.
-            let room = if lines > *spare { lines + if arriving { 2 } else { 0 } } else { *spare };
+            let room = if lines > *spare { (lines + if arriving { 2 } else { 0 }).min(limit) } else { *spare };
             let (w, h) = cells(width, room);
             if let Some(area) = map.best(w, h) && best.as_ref().is_none_or(|b| area.beats(&b.2)) {
                 best = Some((width, room, area));
@@ -305,7 +408,7 @@ fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usiz
     match (best, now) {
         (Some((width, room, area)), now) if now.as_ref().is_none_or(|n| area.beats(&n.2)) => {
             let (x, y) = (area.x as i32 * CELL, area.y as i32 * CELL);
-            Some((Spot { x, y, width, light: light(area, cells(width, room)), busy: !area.is_blank() }, room))
+            Some((Spot { x, y, width, rows, light: light(area, cells(width, room)), busy: !area.is_blank() }, room))
         }
         (_, Some((s, room, area))) => Some((Spot { light: light(area, cells(s.width, room)), busy: true, ..s }, room)),
         (_, None) => current,
@@ -330,7 +433,7 @@ fn a_narrower_column_is_used_when_only_a_margin_is_blank() {
         assert!(room >= wrap(text, inter(true), spot.width).len());
         assert_eq!(pick(&map, text, arriving, Some((spot, room))), Some((spot, room)), "it stays there");
         // From on top of the page it moves into the margin.
-        let over = Spot { x: 300, y: 300, width: 400., light: true, busy: true };
+        let over = Spot { x: 300, y: 300, width: 400., rows: 20, light: true, busy: true };
         assert!(!pick(&map, text, arriving, Some((over, 4))).unwrap().0.busy);
     }
     assert!(pick(&map, "  ", false, None).is_none());
@@ -340,21 +443,24 @@ fn a_narrower_column_is_used_when_only_a_margin_is_blank() {
 fn only_words_over_other_content_are_shaded() {
     let lines = ["One two".to_string()];
     let clear = |busy| {
-        let mut pixmap = blank(400., 1).unwrap();
-        draw(&mut pixmap, &lines, 0..2, Spot { x: 0, y: 0, width: 400., light: false, busy });
+        let spot = Spot { x: 0, y: 0, width: 400., rows: 20, light: false, busy };
+        let (mut pixmap, scale) = blank(spot, 1).unwrap();
+        draw(&mut pixmap, scale, &lines, 0..2, spot);
         pixmap.pixels().iter().filter(|p| p.alpha() == 0).count() as f32 / pixmap.pixels().len() as f32
     };
     let (plain, shaded) = (clear(false), clear(true));
     assert!(plain > shaded + 0.05 && shaded > 0.5, "{plain} {shaded}");
 }
 
-fn size(width: f32, lines: usize) -> (f32, f32) {
-    (width + EDGE * 2., lines as f32 * LINE + EDGE * 2.)
+fn size(width: f32, rows: usize, lines: usize) -> (f32, f32) {
+    let columns = lines.div_ceil(rows).max(1) as f32;
+    (width * columns + GAP * (columns - 1.) + EDGE * 2., lines.min(rows) as f32 * LINE + EDGE * 2.)
 }
 
-fn blank(width: f32, lines: usize) -> Option<Pixmap> {
-    let (scale, (w, h)) = (main_scale(), size(width, lines));
-    Pixmap::new((w * scale).ceil() as u32, (h * scale).ceil() as u32)
+/// An empty image with room for this many lines, and its pixels per point.
+fn blank(spot: Spot, lines: usize) -> Option<(Pixmap, f32)> {
+    let (scale, (w, h)) = (main_scale(), size(spot.width, spot.rows, lines));
+    Some((Pixmap::new((w * scale).ceil() as u32, (h * scale).ceil() as u32)?, scale))
 }
 
 /// Fills left, top, right and height with a mostly opaque colour.
@@ -368,21 +474,22 @@ fn shade(pixmap: &mut Pixmap, (r, g, b): (u8, u8, u8), [left, top, right, height
 }
 
 /// Draws the words in `range`, counted over all lines. Lines start at the left so that written words stay put.
-fn draw(pixmap: &mut Pixmap, lines: &[String], range: std::ops::Range<usize>, spot: Spot) {
+fn draw(pixmap: &mut Pixmap, scale: f32, lines: &[String], range: std::ops::Range<usize>, spot: Spot) {
     let Some(font) = inter(true) else { return };
-    let scale = pixmap.width() as f32 / size(spot.width, 1).0;
     let (white, black) = ((255, 255, 255), (14, 14, 16));
     let (face, edge) = if spot.light { (black, white) } else { (white, black) };
     let mut index = 0;
     for (i, line) in lines.iter().enumerate() {
-        let mut x = EDGE;
+        let start = EDGE + (i / spot.rows) as f32 * (spot.width + GAP);
+        let y = EDGE + (i % spot.rows) as f32 * LINE;
+        let mut x = start;
         for word in line.split(' ') {
             if range.contains(&index) {
                 if spot.busy {
                     let end = x + measure_text(word, SIZE, Some(font)) + EDGE;
-                    shade(pixmap, edge, [if x == EDGE { 0. } else { x }, EDGE + i as f32 * LINE, end, LINE].map(|v| v * scale));
+                    shade(pixmap, edge, [if x == start { x - EDGE } else { x }, y, end, LINE].map(|v| v * scale));
                 }
-                draw_outlined(pixmap, font, word, SIZE, scale, x, EDGE + i as f32 * LINE + 18., face, edge);
+                draw_outlined(pixmap, font, word, SIZE, scale, x, y + 18., face, edge);
             }
             x += measure_text(word, SIZE, Some(font)) + measure_text(" ", SIZE, Some(font));
             index += 1;
@@ -407,35 +514,99 @@ fn wrap(text: &str, font: Option<&Font>, width: f32) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in text.replace("**", "").replace('`', "").lines() {
         let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let word = crate::typography::fit(word, SIZE, font, width);
-            let longer = if line.is_empty() { word.clone() } else { format!("{line} {word}") };
+        for word in paragraph.split_whitespace().flat_map(|word| split(word, font, width)) {
+            let longer = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
             if measure_text(&longer, SIZE, font) <= width {
                 line = longer;
             } else {
-                lines.push(std::mem::replace(&mut line, word));
+                lines.push(std::mem::replace(&mut line, word.to_owned()));
             }
         }
         if !line.is_empty() { lines.push(line); }
     }
-    if lines.len() > MAX_LINES {
-        lines.truncate(MAX_LINES);
-        if let Some(last) = lines.last_mut() {
-            *last = format!("{}…", crate::typography::fit(last, SIZE, font, width - SIZE).trim_end_matches('…'));
-        }
-    }
     lines
 }
 
+/// Cuts a word that is wider than a line, such as a web address, into parts that fit.
+fn split<'a>(word: &'a str, font: Option<&Font>, width: f32) -> Vec<&'a str> {
+    if measure_text(word, SIZE, font) <= width {
+        return vec![word];
+    }
+    let (mut parts, mut start) = (Vec::new(), 0);
+    for (i, c) in word.char_indices() {
+        if i > start && measure_text(&word[start..i + c.len_utf8()], SIZE, font) > width {
+            parts.push(&word[start..i]);
+            start = i;
+        }
+    }
+    parts.push(&word[start..]);
+    parts
+}
+
 #[test]
-fn answers_wrap_within_the_width_and_long_ones_end_with_an_ellipsis() {
+fn answers_wrap_within_the_width_and_lose_no_words() {
     let font = inter(true);
     let lines = wrap("The **total** is 42.\n\nIt adds `6` sevens.", font, 400.);
     assert_eq!(lines, ["The total is 42.", "It adds 6 sevens."]);
-    let long = wrap(&"several words that need wrapping ".repeat(80), font, 400.);
-    assert_eq!(long.len(), MAX_LINES);
-    assert!(long.last().unwrap().ends_with('…'));
+    let text = "several words that need wrapping ".repeat(80);
+    let long = wrap(&text, font, 400.);
+    assert!(long.len() > MAX_LINES);
+    assert_eq!(long.join(" "), text.trim());
     assert!(long.iter().all(|l| measure_text(l, SIZE, font) <= 400.));
+    let link = format!("https://example.com/{}", "path-é/".repeat(40));
+    let parts = wrap(&link, font, 250.);
+    assert_eq!(parts.concat(), link);
+    assert!(parts.iter().all(|l| measure_text(l, SIZE, font) <= 250.));
     assert!(wrap("  ", font, 400.).is_empty());
     assert!(reading_time("42") >= Duration::from_secs(8));
+}
+
+#[test]
+fn a_long_answer_uses_more_columns_and_then_more_pages() {
+    let font = inter(true);
+    for (cols, screen_rows) in [(756, 491), (512, 332), (1280, 720)] {
+        let map = ScreenMap::new(&vec![20u8; cols * screen_rows * 4], cols, screen_rows).unwrap();
+        for count in [5, 60, 200, 1500] {
+            let text = (0..count).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+            for arriving in [false, true] {
+                let (spot, room) = pick(&map, &text, arriving, None).expect("a long answer is always shown");
+                let (w, h) = size(spot.width, spot.rows, room);
+                assert!(spot.x >= 0 && spot.x as f32 + w <= (cols as i32 * CELL) as f32, "{cols} {count} {spot:?} {w}");
+                assert!(spot.y >= NOTCH && spot.y as f32 + h <= (screen_rows as i32 * CELL) as f32, "{count} {spot:?} {h}");
+                // Reading every page gives back the whole answer.
+                let all = wrap(&text, font, spot.width);
+                let limit = capacity(spot.width, spot.rows, cols as i32 * CELL);
+                let (mut first, mut read) = (0, Vec::new());
+                loop {
+                    let mut lines = page(&all, first, limit);
+                    assert!(lines.len() <= room, "{} lines, room for {room}", lines.len());
+                    if first + limit >= all.len() { read.extend(lines); break; }
+                    assert_eq!(lines.pop().as_deref(), Some(MORE));
+                    read.extend(lines);
+                    first += limit - 1;
+                }
+                assert_eq!(read.join(" "), text);
+            }
+        }
+    }
+    // A growing answer near the right edge moves so that its second column is visible.
+    let near = Spot { x: 1100, y: 600, width: 400., rows: 20, light: false, busy: false };
+    let moved = inside(near, 30, (0, 0, 1512, 982));
+    assert!(moved.x as f32 + size(400., 20, 30).0 <= 1512. && moved.y as f32 + size(400., 20, 30).1 <= 982.);
+}
+
+#[test]
+fn the_second_column_is_drawn_beside_the_first() {
+    let spot = Spot { x: 0, y: 0, width: 250., rows: 4, light: false, busy: false };
+    let lines: Vec<String> = (0..6).map(|i| format!("line {i}")).collect();
+    let (mut pixmap, scale) = blank(spot, 6).unwrap();
+    draw(&mut pixmap, scale, &lines, 0..12, spot);
+    let ink = |left: f32, top: f32, right: f32, bottom: f32| {
+        let (w, inside) = (pixmap.width(), |v: u32, a: f32, b: f32| (v as f32) >= a * scale && (v as f32) < b * scale);
+        pixmap.pixels().iter().enumerate()
+            .filter(|(i, p)| p.alpha() > 0 && inside(*i as u32 % w, left, right) && inside(*i as u32 / w, top, bottom)).count()
+    };
+    let column = EDGE + 250. + GAP;
+    assert!(ink(0., 0., 250., 110.) > 0 && ink(column, 0., column + 250., LINE * 2.) > 0);
+    assert_eq!(ink(column, LINE * 2. + EDGE * 2., column + 250., 200.), 0, "only two lines are left for it");
 }

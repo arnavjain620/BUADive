@@ -62,6 +62,8 @@ pub struct ExecutedAction {
     pub scroll_point: Option<(i32, i32)>,
     pub new_snapshot: Option<UiSnapshot>,
     pub attached_image: Option<ChatImage>,
+    /// Images taken before `attached_image` by the same action, oldest first.
+    pub earlier_images: Vec<ChatImage>,
     pub aborted_by_user: bool,
 }
 
@@ -229,7 +231,102 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
     })
 }
 
+/// The most screenfuls one `screenshot` with `pages` returns.
+const MAX_PAGES: u64 = 6;
+
+/// Screenfuls after the first one, and what the model should know about them.
+struct FurtherPages {
+    shots: Vec<buadive_cursor::ScreenshotResult>,
+    note: String,
+}
+
+/// How far to scroll for the next screenful of an area. A fifth stays visible, so no line is cut in two.
+fn page_step(area: i32, window: i32) -> i32 {
+    (area.clamp(200, window.max(200)) * 4 / 5).max(160)
+}
+
+/// Scrolls by about this many points, down when positive.
+fn scroll_by(window: isize, point: (i32, i32), distance: i32) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    return buadive_cursor::input::scroll_points(window, point, distance);
+    #[cfg(not(target_os = "macos"))]
+    {
+        // One wheel tick is about 100 points.
+        let mut ticks = (distance.abs() + 50) / 100;
+        while ticks > 0 {
+            let now = ticks.min(8);
+            mouse_scroll(window, point, if distance < 0 { "up" } else { "down" }, now)?;
+            ticks -= now;
+        }
+        Ok(())
+    }
+}
+
 impl ToolExecutor {
+    /// Captures the screenfuls below the current one, then scrolls back. If the page does not return to
+    /// exactly where it was, the last image shows where it is now.
+    async fn read_further(
+        &self, pages: usize, snap: Option<&UiSnapshot>, resolution: ScreenResolution, hub: Option<&SteeringHub>,
+    ) -> Result<FurtherPages> {
+        let (window, left, top, right, bottom) =
+            foreground_window_rect().ok_or_else(|| anyhow!("there is no window in front"))?;
+        let found = snap.filter(|s| s.window.hwnd == window)
+            .and_then(|s| resolve_scroll_target_detailed(s, None, None, None, false, None).ok());
+        let (point, area) = found.map_or((((left + right) / 2, (top + bottom) / 2), bottom - top), |(p, _, r)| {
+            let (first, last) = (r.top.max(top), r.bottom.min(bottom));
+            // The middle of a long page is far below the window.
+            let y = if (first..last).contains(&p.1) { p.1 } else { (first + last) / 2 };
+            ((p.0, y), last - first)
+        });
+        let step = page_step(area, bottom - top);
+        let cancelled = || hub.is_some_and(|h| h.is_cancelled());
+        let in_front = || foreground_window_rect().is_some_and(|w| w.0 == window);
+        let settle = |before: buadive_cursor::LumaFrame| {
+            let hub = hub.cloned();
+            tokio::task::spawn_blocking(move || {
+                wait_for_visual_transition_cancellable(&before, 300, 500, 24, move || {
+                    hub.as_ref().is_some_and(|h| h.is_cancelled())
+                }).changed
+            })
+        };
+        let start = buadive_cursor::capture_cv_frame(Some(window))?;
+        let (mut shots, mut scrolled) = (Vec::new(), 0);
+        let mut end = "There is more below.";
+        while shots.len() + 1 < pages && !cancelled() {
+            let before = buadive_cursor::capture_cv_frame(Some(window))?;
+            scroll_by(window, point, step)?;
+            let moved = settle(before).await?;
+            if !in_front() {
+                return Ok(FurtherPages { shots, note: "Stopped reading because another window came to the front.".into() });
+            }
+            if !moved {
+                end = "The last one is the end of the page.";
+                break;
+            }
+            scrolled += step;
+            shots.push(buadive_cursor::capture_screenshot(resolution, ScreenshotScope::Window, &[])?);
+        }
+        if shots.is_empty() {
+            return Ok(FurtherPages { shots, note: "The page does not scroll further down, so this is all of it from here.".into() });
+        }
+        let count = shots.len() + 1;
+        let before = buadive_cursor::capture_cv_frame(Some(window))?;
+        scroll_by(window, point, -scrolled)?;
+        settle(before).await?;
+        let returned = buadive_cursor::capture_cv_frame(Some(window))
+            .is_ok_and(|now| !start.diff(&now).is_visual_change());
+        let view = if returned {
+            "The page is back at image 1, so take ix,iy only from image 1.".to_owned()
+        } else {
+            shots.push(buadive_cursor::capture_screenshot(resolution, ScreenshotScope::Window, &[])?);
+            format!("Image {} shows where the page is now, so take ix,iy only from it.", count + 1)
+        };
+        Ok(FurtherPages {
+            shots,
+            note: format!("[{count} SCREENFULS, one image each from top to bottom, overlapping a little. {end} {view}]"),
+        })
+    }
+
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
         Self {
             uia,
@@ -310,6 +407,7 @@ impl ToolExecutor {
             }
         };
         let mut attached_image: Option<ChatImage> = None;
+        let mut earlier_images: Vec<ChatImage> = Vec::new();
         let mut image_meta: Option<ExecutedImageMeta> = None;
         #[cfg(target_os = "linux")]
         let mut opened_fallback = false;
@@ -2388,7 +2486,7 @@ impl ToolExecutor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let save_path = args.get("save_path").and_then(|v| v.as_str());
-                let resolution = ScreenResolution::from_str_loose(res_str);
+                let resolution = ScreenResolution::from_str_loose(res_str).for_model();
                 if let Some(snap) = last_snap {
                     if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
                         return Err(anyhow!(
@@ -2413,7 +2511,11 @@ impl ToolExecutor {
                     ScreenshotScope::Window
                 };
 
-                let want_som = args
+                let pages = args.get("pages").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, MAX_PAGES) as usize;
+                let reading = pages > 1 && matches!(scope, ScreenshotScope::Window)
+                    && !copy_to_clipboard && save_path.is_none();
+                // Badge positions would be wrong after scrolling.
+                let want_som = !reading && args
                     .get("som")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(cfg.set_of_mark_enabled && !copy_to_clipboard && save_path.is_none());
@@ -2461,6 +2563,13 @@ impl ToolExecutor {
                         capture_screenshot_with_som(resolution, scope, &boxes, &som_cands)?;
                     (s, String::new(), applied)
                 };
+                let further = if reading {
+                    // What was captured is still useful if the rest can't be read.
+                    self.read_further(pages, last_snap, resolution, cancel_hub.as_ref()).await
+                        .unwrap_or_else(|e| FurtherPages { shots: Vec::new(), note: format!("Only this screenful was read: {e:#}") })
+                } else {
+                    FurtherPages { shots: Vec::new(), note: String::new() }
+                };
                 let som_note = if !applied_som.is_empty() {
                     if let Some(snap) = last_snap {
                         self.numbers.set(snap.window.hwnd, applied_som.clone());
@@ -2469,12 +2578,11 @@ impl ToolExecutor {
                 } else {
                     String::new()
                 };
-                summary = format!(
-                    "Captured {} {} ({}KB)",
-                    shot.resolution,
-                    scope_str,
-                    (shot.size_bytes + 512) / 1024
-                );
+                summary = if reading {
+                    format!("Read {} screenfuls", further.shots.len() + 1)
+                } else {
+                    format!("Captured {} {} ({}KB)", shot.resolution, scope_str, (shot.size_bytes + 512) / 1024)
+                };
                 *self.last_shot.lock() = Some(ShotTransform {
                     orig_left: shot.orig_left,
                     orig_top: shot.orig_top,
@@ -2502,6 +2610,12 @@ impl ToolExecutor {
                     if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") },
                     som_note
                 );
+                if reading {
+                    output.push(' ');
+                    output.push_str(&further.note);
+                    need_dom_refresh = !further.shots.is_empty();
+                    settle_ms = 0;
+                }
                 #[cfg(not(target_os = "linux"))]
                 cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
                     shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
@@ -2509,17 +2623,18 @@ impl ToolExecutor {
                 let b64_len = shot.base64_data.len() as u64;
                 image_meta = Some(ExecutedImageMeta {
                     #[cfg(target_os = "linux")]
-                    progress_frame: shot.progress_frame,
+                    progress_frame: shot.progress_frame.clone(),
                     width: shot.img_width,
                     height: shot.img_height,
                     encode_ms: cap_ms,
                     encoded_bytes: b64_len,
                     is_snippet: false,
                 });
-                attached_image = Some(ChatImage {
-                    mime_type: shot.mime_type,
-                    base64_data: shot.base64_data,
-                });
+                let mut images: Vec<ChatImage> = std::iter::once(shot).chain(further.shots)
+                    .map(|s| ChatImage { mime_type: s.mime_type, base64_data: s.base64_data })
+                    .collect();
+                attached_image = images.pop();
+                earlier_images = images;
             }
 
             "memory_save" => {
@@ -2891,6 +3006,7 @@ impl ToolExecutor {
             scroll_point,
             new_snapshot,
             attached_image,
+            earlier_images,
             aborted_by_user,
         })
     }
@@ -5188,4 +5304,13 @@ fn independent_click_respects_hit_bounds_and_protection() {
     nodes[1].rect.right = 40;
     nodes[1].is_protected = true;
     assert!(independent_target(&nodes, 20, 30).is_err());
+}
+
+#[test]
+fn each_screenful_overlaps_the_last_one_and_stays_within_the_window() {
+    assert_eq!(page_step(900, 951), 720);
+    // A whole document is taller than the window it is in.
+    assert_eq!(page_step(12_000, 951), 760);
+    assert_eq!(page_step(-40, 951), 160);
+    assert!((1..951).all(|h| page_step(h, h) < h.max(200)));
 }

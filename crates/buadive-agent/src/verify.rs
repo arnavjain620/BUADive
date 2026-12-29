@@ -749,7 +749,7 @@ pub(crate) fn can_crop_recheck(args: &serde_json::Value, goal: &str) -> bool {
     args.is_object()
         && args.get("scope").is_none_or(|s| s == "window")
         && args.get("resolution").is_none_or(|s| s == "240p" || s == "360p")
-        && ["region","x","y","id","name","save_path","copy_to_clipboard"].iter()
+        && ["region","x","y","id","name","save_path","copy_to_clipboard","pages"].iter()
             .all(|k| args.get(*k).is_none())
         && !["screenshot","screen shot","capture","full screen","entire window","whole screen",
             "draw ","annotate","highlight","point out","where is"].iter().any(|s| lower.contains(s))

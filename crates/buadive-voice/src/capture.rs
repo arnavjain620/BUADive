@@ -383,6 +383,7 @@ fn run_with_config(
                 )
             });
 
+            stt.wake();
             steerer.reset();
             vad_ref.reset();
             {
@@ -451,10 +452,11 @@ fn run_with_config(
                         st.last_error = Some(format!("Mic error: {e:#}"));
                     }
                     if stt.failed() {
+                        // It was already restarted once. Turn the mic off, but keep it usable:
+                        // the next press starts the model again.
                         listening_flag.store(false, Ordering::SeqCst);
                         let mut st = ui.write();
-                        st.ready = false;
-                        st.last_error = Some(format!("{e:#}. Reload Parakeet in Voice settings."));
+                        st.last_error = Some(format!("{e:#}. Press the mic to try again."));
                     }
                     // If user did not mute, retry cleanly after a short backoff (e.g. USB mic reconnect)
                     if listening_flag.load(Ordering::SeqCst) {

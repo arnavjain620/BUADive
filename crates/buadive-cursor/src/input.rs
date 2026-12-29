@@ -16,6 +16,9 @@ mod platform;
 #[cfg(target_os = "linux")]
 pub use platform::{independent_score_tap, independent_tap};
 
+#[cfg(target_os = "macos")]
+pub use platform::scroll_points;
+
 pub use platform::{
     draw_paced, foreground_window_rect, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, mouse_scroll,

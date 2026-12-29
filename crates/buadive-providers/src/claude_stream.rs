@@ -483,7 +483,8 @@ pub(crate) fn claude_effort_arg(effort: ReasoningEffort) -> &'static str {
 }
 
 pub(crate) fn build_claude_user_message(prompt_text: &str, images: &[ChatImage]) -> Value {
-    let mut content = Vec::with_capacity(images.len() + 1);
+    // Text first: knowing the task before seeing the screen makes clicks more accurate.
+    let mut content = vec![json!({ "type": "text", "text": prompt_text })];
     for img in images {
         content.push(json!({
             "type": "image",
@@ -494,10 +495,6 @@ pub(crate) fn build_claude_user_message(prompt_text: &str, images: &[ChatImage])
             }
         }));
     }
-    content.push(json!({
-        "type": "text",
-        "text": prompt_text
-    }));
     json!({
         "type": "user",
         "message": {
@@ -610,11 +607,11 @@ mod tests {
         );
         assert_eq!(msg["type"], "user");
         assert_eq!(msg["message"]["role"], "user");
-        assert_eq!(msg["message"]["content"][0]["type"], "image");
-        assert_eq!(msg["message"]["content"][0]["source"]["media_type"], "image/jpeg");
-        assert_eq!(msg["message"]["content"][0]["source"]["data"], "abc123");
-        assert_eq!(msg["message"]["content"][1]["type"], "text");
-        assert_eq!(msg["message"]["content"][1]["text"], "Click Send");
+        assert_eq!(msg["message"]["content"][1]["type"], "image");
+        assert_eq!(msg["message"]["content"][1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(msg["message"]["content"][1]["source"]["data"], "abc123");
+        assert_eq!(msg["message"]["content"][0]["type"], "text");
+        assert_eq!(msg["message"]["content"][0]["text"], "Click Send");
     }
 
     #[cfg(target_os = "linux")]

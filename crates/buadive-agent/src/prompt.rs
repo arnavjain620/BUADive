@@ -27,7 +27,7 @@ TOOLS (use exact schema):
 - snippet {window?,crop?,max_width?,attach?,x?,y?,width?,height?,resolution?,copy_to_clipboard?,save_path?}
 - annotate_screen {id?,name?,color?,label?,duration_ms?,items?} | clear_annotations {} | app_control {action:"stop_listening|hide_notch|show_notch|open_window"}
 - wait {wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
-- inspect {} | screenshot {resolution:"96p|144p|240p|360p|480p|720p",scope?,region?,som?}
+- inspect {} | screenshot {resolution:"96p|144p|240p|360p|480p|720p",scope?,region?,pages?,som?}
 - memory_save {kind,key,content} | memory_search {query} | memory_read {file} | done {summary}
 
 CORE RULES:
@@ -325,7 +325,9 @@ const SYSTEM_ON_MAC: &[(&str, &str)] = &[
 ];
 
 const MAC_RULES: &str = r#"
-- MACOS RULES: Use Mac shortcuts (cmd+c, cmd+v, cmd+tab, cmd+w, cmd+q, cmd+space). `ctrl` and `option` are separate keys. `menu` nodes at the end of the DOM are the app's menu bar: click one to open it, then click the item. There is no MS Paint, so draw in Excalidraw unless the user names another app. Minimized windows are not listed: `open_app` brings them back. Blender keeps the ctrl and alt shortcuts described above (alt is the option key)."#;
+- MACOS RULES: Use Mac shortcuts (cmd+c, cmd+v, cmd+tab, cmd+w, cmd+q, cmd+space). `ctrl` and `option` are separate keys. `menu` nodes at the end of the DOM are the app's menu bar: click one to open it, then click the item. There is no MS Paint, so draw in Excalidraw unless the user names another app. Minimized windows are not listed: `open_app` brings them back. Blender keeps the ctrl and alt shortcuts described above (alt is the option key).
+- READING: Read what is on screen from the DOM text above and from `screenshot {}`. Leave out `resolution`: every screenshot is sharp enough to read. For a whole page, article, chat or document call `screenshot {"pages":6}` once: it scrolls down, returns one image per screenful and scrolls back. For several tabs or sections, batch them all in ONE turn: [click(tab 1), screenshot({"pages":6}), click(tab 2), screenshot({"pages":6}), ...]. NEVER select or copy text to read it: no cmd+a, cmd+c or clipboard_read unless the user asked to copy or paste.
+- SMALL TARGETS: Prefer an id, name or badge number. For a control that is not in the DOM, click its center with ix,iy from the latest screenshot. If it is tiny or crowded, first take `screenshot {"region":[x,y,w,h]}` (screen coordinates) around it."#;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
@@ -341,6 +343,7 @@ mod tests {
         for gone in ["Windows PC", "win+r", "alt+f4", ".exe`", "CF_HDROP", "GDI", "Downloads\\", "ctrl+v", "ctrl+a", "Taskbar", "alt+left"] {
             assert!(!system_prompt().contains(gone), "{gone} is still in the Mac prompt");
         }
+        assert!(core_system_prompt().contains("NEVER select or copy text to read it"));
         assert!(controls_prompt().contains("macOS") && compaction_prompt().contains("macOS"));
     }
 }

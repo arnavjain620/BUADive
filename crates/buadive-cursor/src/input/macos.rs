@@ -491,14 +491,21 @@ pub fn draw_paced(
     Ok(drawn)
 }
 
+/// Points per wheel tick. Browsers already moved this far for three lines, but native apps only 30.
+const TICK: i32 = 120;
+
 pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i32) -> Result<()> {
+    let distance = ticks.clamp(1, 12) * TICK;
+    match direction {
+        "down" => return scroll_points(window, (x, y), distance),
+        "up" => return scroll_points(window, (x, y), -distance),
+        _ => {}
+    }
     // One Windows wheel tick scrolls three lines.
     let lines = ticks.clamp(1, 12) * 3;
-    let (vertical, horizontal) = match direction {
-        "up" => (lines, 0),
-        "down" => (-lines, 0),
-        "left" => (0, lines),
-        "right" => (0, -lines),
+    let horizontal = match direction {
+        "left" => lines,
+        "right" => -lines,
         _ => bail!("Invalid scroll direction"),
     };
     check_target(window, x, y)?;
@@ -507,10 +514,32 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     move_to(x, y)?;
     pause(8);
     let event = CGEvent::new_scroll_wheel_event2(
-        source().as_deref(), CGScrollEventUnit::Line, 2, vertical, horizontal, 0,
+        source().as_deref(), CGScrollEventUnit::Line, 2, 0, horizontal, 0,
     );
     CGEvent::set_location(event.as_deref(), point(x, y));
     post(event, CGEventFlags(0))
+}
+
+/// Scrolls by an exact distance in points, down when positive. A wheel tick moves a different
+/// distance in every app.
+pub fn scroll_points(window: isize, (x, y): (i32, i32), distance: i32) -> Result<()> {
+    check_target(window, x, y)?;
+    focus_if_given(window);
+    let _restore = RestorePointer::new();
+    move_to(x, y)?;
+    pause(8);
+    let mut left = distance;
+    while left != 0 {
+        let part = left.clamp(-400, 400);
+        let event = CGEvent::new_scroll_wheel_event2(
+            source().as_deref(), CGScrollEventUnit::Pixel, 1, -part, 0, 0,
+        );
+        CGEvent::set_location(event.as_deref(), point(x, y));
+        post(event, CGEventFlags(0))?;
+        left -= part;
+        pause(6);
+    }
+    Ok(())
 }
 
 fn key_event(key: u16, down: bool, flags: CGEventFlags) -> Result<()> {

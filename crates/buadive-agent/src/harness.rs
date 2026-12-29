@@ -2359,7 +2359,7 @@ impl AgentHarness {
                             buadive_cursor::ScreenResolution::P360
                         } else {
                             buadive_cursor::ScreenResolution::P240
-                        };
+                        }.for_model();
                         // On Chess.com / Lichess, crop directly to the 8x8 square board so pieces
                         // are 2x sharper at half the JPEG size (~12KB 360x360) for lightning-fast moves!
                         // Keep the surrounding controls visible on first inspection.
@@ -4206,7 +4206,7 @@ impl AgentHarness {
                             .unwrap_or_default();
                         let cap_t0 = Instant::now();
                         if let Ok((shot, applied)) = buadive_cursor::capture_screenshot_with_som(
-                            buadive_cursor::ScreenResolution::P360,
+                            buadive_cursor::ScreenResolution::P360.for_model(),
                             buadive_cursor::ScreenshotScope::Window,
                             &[],
                             &cands,
@@ -4242,7 +4242,7 @@ impl AgentHarness {
                                 base64_data: shot.base64_data,
                             });
                             recovery_note = format!(
-                                "[VISUAL CHECK BEFORE CLAIMING MISSING]: You claimed a requested document or control was not on screen without checking the live pixels. Inspect this 360p screenshot ({}x{}, origin=({},{}), orig={}x{}) and the refreshed 160-node DOM{}. If the item IS visible on screen, click/download it now using its UIA id, Set-of-Mark number, or exact coordinates!",
+                                "[VISUAL CHECK BEFORE CLAIMING MISSING]: You claimed a requested document or control was not on screen without checking the live pixels. Inspect this screenshot ({}x{}, origin=({},{}), orig={}x{}) and the refreshed 160-node DOM{}. If the item IS visible on screen, click/download it now using its UIA id, Set-of-Mark number, or exact coordinates!",
                                 shot.img_width,
                                 shot.img_height,
                                 shot.orig_left,
@@ -4257,7 +4257,7 @@ impl AgentHarness {
                                     step,
                                     TraceEventKind::LocalDecision,
                                     "Visual check before accepting 'not on screen'",
-                                    format!("Attached 360p SoM screenshot ({}KB) + 160-node deep UIA refresh", (shot.size_bytes + 512) / 1024),
+                                    format!("Attached SoM screenshot ({}KB) + 160-node deep UIA refresh", (shot.size_bytes + 512) / 1024),
                                 ),
                             );
                             continue;
@@ -4409,6 +4409,12 @@ impl AgentHarness {
                             );
                             deferred_premature_done = Some(reason);
                         }
+                    }
+                    let planned_len = batch_steps.len();
+                    batch_steps = crate::plan_guard::read_instead_of_copying(&input.text, batch_steps);
+                    if batch_steps.len() != planned_len {
+                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                            "Reading the screen instead of copying", "The request was not about copying."));
                     }
                     let batch_len = batch_steps.len();
                     // Don't transform outlines independently of subsequent bucket fills.
@@ -5435,6 +5441,7 @@ impl AgentHarness {
                                 }
 
                                 if let Some(img) = exec.attached_image {
+                                    pending_images.extend(exec.earlier_images);
                                     pending_images.push(img);
                                     if needs_visual_verify
                                         && matches!(planned.tool.as_str(), "screenshot" | "snippet")
@@ -6160,7 +6167,7 @@ fn capture_visual_verify_frame(
 ) -> Option<(ChatImage, u32, u32, u64, String, String)> {
     let cap_t0 = Instant::now();
     let shot = buadive_cursor::capture_screenshot(
-        buadive_cursor::ScreenResolution::P360,
+        buadive_cursor::ScreenResolution::P360.for_model(),
         buadive_cursor::ScreenshotScope::Window,
         &[],
     )
@@ -6170,7 +6177,7 @@ fn capture_visual_verify_frame(
     let max_x = shot.orig_left + shot.orig_width as i32;
     let max_y = shot.orig_top + shot.orig_height as i32;
     let note = format!(
-        "[VISUAL VERIFY CHECKPOINT (PASS {}/{}) — 360p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}, VALID WINDOW BOUNDS x={}..{}, y={}..{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{} (MUST stay strictly within x={}..{}, y={}..{}!).\nClosely inspect the ACTUAL pixels in this fresh 360p screenshot! Check for:\n1) Wrong colors, unfilled white regions/window panes, white slivers/seams, or leaked bucket fills\n2) Missing details, crooked lines, occluded shapes behind opaque fills, or wrong labels\n3) Any unfinished part of the user's request (including 3D camera rotation/angle/framing in Blender)\nIf you spot ANY visible defect, fix ALL defects in ONE clean polish batch now using exact coordinates strictly inside x={}..{}, y={}..{}. ONLY reply with {{\"done\":\"<verified summary>\"}} once every requested detail and color visually matches!",
+        "[VISUAL VERIFY CHECKPOINT (PASS {}/{}) — FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}, VALID WINDOW BOUNDS x={}..{}, y={}..{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{} (MUST stay strictly within x={}..{}, y={}..{}!).\nClosely inspect the ACTUAL pixels in this fresh screenshot! Check for:\n1) Wrong colors, unfilled white regions/window panes, white slivers/seams, or leaked bucket fills\n2) Missing details, crooked lines, occluded shapes behind opaque fills, or wrong labels\n3) Any unfinished part of the user's request (including 3D camera rotation/angle/framing in Blender)\nIf you spot ANY visible defect, fix ALL defects in ONE clean polish batch now using exact coordinates strictly inside x={}..{}, y={}..{}. ONLY reply with {{\"done\":\"<verified summary>\"}} once every requested detail and color visually matches!",
         pass,
         max_passes,
         shot.img_width,

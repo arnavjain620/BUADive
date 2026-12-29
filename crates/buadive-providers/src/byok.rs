@@ -324,7 +324,8 @@ impl WarmByokClient {
             messages.push(json!({ "role": "user", "content": u }));
             messages.push(json!({ "role": "assistant", "content": a }));
         }
-        let mut content = Vec::with_capacity(req.images.len() + 1);
+        // Text first: knowing the task before seeing the screen makes clicks more accurate.
+        let mut content = vec![json!({ "type": "text", "text": req.prompt })];
         for img in &req.images {
             content.push(json!({
                 "type": "image",
@@ -335,7 +336,6 @@ impl WarmByokClient {
                 }
             }));
         }
-        content.push(json!({ "type": "text", "text": req.prompt }));
         messages.push(json!({ "role": "user", "content": content }));
 
         // Mark system prompt with Anthropic ephemeral prompt caching for ~90% TTFT/token savings!

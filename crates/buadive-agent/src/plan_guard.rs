@@ -538,6 +538,42 @@ pub fn goal_is_highlight_only(goal: &str) -> bool {
     .any(|v| low.contains(v))
 }
 
+/// Copying is for moving text, not for reading it: it changes the user's selection and clipboard.
+/// Unless the goal is about copying, a clipboard read becomes a look at the whole page, and the
+/// "select all" and "copy" before it are dropped.
+pub fn read_instead_of_copying(goal: &str, steps: Vec<PlannedStep>) -> Vec<PlannedStep> {
+    const COPYING: &[&str] = &[
+        "copy", "copies", "copied", "copying", "clipboard", "paste", "pastes", "pasted", "pasting", "cut",
+    ];
+    let low = goal.to_ascii_lowercase();
+    if low.split(|c: char| !c.is_alphanumeric()).any(|word| COPYING.contains(&word)) {
+        return steps;
+    }
+    let mut kept: Vec<PlannedStep> = Vec::with_capacity(steps.len());
+    for step in steps {
+        if step.tool != "clipboard_read" {
+            kept.push(step);
+            continue;
+        }
+        while kept.last().is_some_and(selects_or_copies) {
+            kept.pop();
+        }
+        kept.push(PlannedStep { tool: "screenshot".into(), args: serde_json::json!({"pages": 6}) });
+    }
+    kept
+}
+
+/// "Select all", "copy", or a plain pause between them.
+fn selects_or_copies(step: &PlannedStep) -> bool {
+    if step.tool == "wait" {
+        return step.args.as_object().is_none_or(|args| args.keys().all(|k| k == "ms"));
+    }
+    let keys = step.args.get("keys").and_then(|v| v.as_str()).unwrap_or("");
+    let keys: String = keys.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    step.tool == "hotkey"
+        && matches!(keys.as_str(), "cmd+a" | "ctrl+a" | "command+a" | "cmd+c" | "ctrl+c" | "command+c")
+}
+
 /// Blocks accidental `click` tool calls when the user asked ONLY to highlight/show/point out
 /// an element, explicitly said `"not click"` / `"don't click"`, or asked to highlight a social
 /// counter (e.g. GitHub `"highlight how many stars it has"`) and the model tries to click the
@@ -855,6 +891,29 @@ mod tests {
             verify_step_postcondition(&dl1, Some(&before), &after_menu, false),
             PlanStepVerdict::Halt { ref reason } if reason.contains("dropdown/menu")
         ));
+    }
+
+    #[test]
+    fn reading_a_page_never_uses_the_clipboard_unless_the_user_asked_to_copy() {
+        let step = |tool: &str, args| PlannedStep { tool: tool.into(), args };
+        let key = |keys: &str| step("hotkey", json!({"keys": keys}));
+        // A batch from a real run that was asked to summarise every section of a page.
+        let batch = || vec![
+            step("click", json!({"id": "e32"})), key("cmd+a"), key("Cmd + C"), step("wait", json!({"ms": 200})),
+            step("clipboard_read", json!({"max_chars": 30000})),
+            step("click", json!({"id": "e33"})), key("cmd+a"), key("cmd+c"), step("clipboard_read", json!({})),
+        ];
+        let tools = |steps: &[PlannedStep]| steps.iter().map(|s| s.tool.clone()).collect::<Vec<_>>();
+        let read = read_instead_of_copying("give me a summary of this entire roadmap", batch());
+        assert_eq!(tools(&read), ["click", "screenshot", "click", "screenshot"]);
+        assert_eq!(read[1].args["pages"], 6);
+        for goal in ["Copy this page into my notes", "What's on my clipboard?", "paste it in the doc"] {
+            assert_eq!(read_instead_of_copying(goal, batch()).len(), batch().len(), "{goal}");
+        }
+        // Other shortcuts and waits stay.
+        let typing = vec![key("cmd+a"), step("type_text", json!({"text": "hi"})),
+            step("wait", json!({"wait_for": "Saved"})), step("clipboard_read", json!({}))];
+        assert_eq!(tools(&read_instead_of_copying("rename the file", typing)), ["hotkey", "type_text", "wait", "screenshot"]);
     }
 
     #[test]

@@ -50,6 +50,15 @@ impl SpeechBackend {
         }
     }
 
+    /// Call when the microphone turns on, before anyone speaks.
+    pub fn wake(&mut self) {
+        match self {
+            Self::Native(_) => {}
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Mlx(e) => e.wake(),
+        }
+    }
+
     pub fn begin_stream(&mut self) -> Result<()> {
         match self {
             Self::Native(e) => e.begin_stream(),

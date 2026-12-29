@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+import time
 
 RATE = 16_000
 LIMIT = 32 * RATE
@@ -42,7 +43,11 @@ def locate(spec, home):
 
 
 class Decoder:
-    """Preview in 480 ms blocks. Re-decode once at the end to resolve draft tokens."""
+    """Preview by decoding everything heard so far.
+
+    Parakeet's streaming mode needs about 20 s of lookahead to be accurate. With a short one it
+    returns blanks, while a full pass takes 0.1 to 0.2 s for a normal command.
+    """
     def __init__(self, folder):
         import mlx.core as mx
         import numpy as np
@@ -53,19 +58,27 @@ class Decoder:
         if self.model.preprocessor_config.sample_rate != RATE:
             raise ValueError("Parakeet must accept 16 kHz audio")
         mx.eval(self.model.parameters())
-        self.stream = None
         self.audio = bytearray()
+        self.reset()
+        # The first pass compiles the GPU code. Do it before the user speaks.
+        self.decode(bytes(RATE * 4))
 
     def reset(self):
-        if self.stream is not None:
-            self.stream.__exit__(None, None, None)
-            self.stream = None
         self.audio.clear()
+        self.preview, self.decoded, self.cost = "", 0, 0.0
 
-    def samples(self, data):
-        return self.mx.array(self.np.frombuffer(data, dtype="<f4").copy())
+    def decode(self, data):
+        # Avoid the STFT padding edge case on very short utterances.
+        if len(data) < RATE // 10 * 4:
+            return ""
+        audio = self.mx.array(self.np.frombuffer(data, dtype="<f4").copy())
+        return self.model.generate(self.mel(audio, self.model.preprocessor_config))[0].text
 
     def process(self, op, data):
+        if op == b"W":
+            # Reads the model back into memory if macOS swapped it out while idle.
+            self.decode(bytes(RATE * 4))
+            return ""
         if op == b"R":
             self.reset()
             return ""
@@ -73,17 +86,17 @@ class Decoder:
             raise ValueError("Utterance too long")
         self.audio.extend(data)
         if op == b"P":
-            if self.stream is None:
-                self.stream = self.model.transcribe_stream(context_size=(128, 8))
-                self.stream.__enter__()
-            self.stream.add_audio(self.samples(data))
-            return self.stream.result.text
-        audio = self.samples(self.audio)
+            # Long or slow passes run less often, so previews never fall behind the microphone.
+            fresh = (len(self.audio) - self.decoded) / 4 / RATE
+            if fresh >= 3 * self.cost:
+                started = time.monotonic()
+                # Punctuation at the end of a preview is a guess that the next words often undo.
+                self.preview = self.decode(bytes(self.audio)).rstrip(" .,?!")
+                self.cost, self.decoded = time.monotonic() - started, len(self.audio)
+            return self.preview
+        audio = bytes(self.audio)
         self.reset()
-        # Avoid the STFT padding edge case on very short utterances.
-        if len(audio) < RATE // 10:
-            return ""
-        return self.model.generate(self.mel(audio, self.model.preprocessor_config))[0].text
+        return self.decode(audio)
 
 
 def reply(out, **record):
@@ -100,7 +113,7 @@ def serve(model, src, out):
         if len(header) != 5:
             raise ValueError("Truncated request")
         op, count = struct.unpack("<cI", header)
-        if op not in (b"P", b"F", b"R") or count > LIMIT or (op == b"R" and count):
+        if op not in (b"P", b"F", b"R", b"W") or count > LIMIT or (op in (b"R", b"W") and count):
             raise ValueError("Invalid PCM request")
         data = src.read(4 * count)
         if len(data) != 4 * count:

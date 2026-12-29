@@ -5,6 +5,7 @@
 
 typedef void (*NotchEvent)(int, double, double, const char *);
 enum { Hover, Leave, Click, ToggleMode, Submit, Editing, Closed, Repaint };
+static const double EditorLeft = 17, EditorRight = 52, EditorPad = 14;
 static NSString *const PositionKey = @"PersonalNotchPositionV1";
 
 @interface CommandPanel : NSPanel
@@ -24,14 +25,16 @@ static NSString *const PositionKey = @"PersonalNotchPositionV1";
 }
 @end
 
-@interface PersonalNotchView : NSView <NSTextFieldDelegate, NSWindowDelegate>
+@interface PersonalNotchView : NSView <NSTextViewDelegate, NSWindowDelegate>
 @property(nonatomic) NotchEvent emit;
 @property(nonatomic) NSPoint down, origin;
 @property(nonatomic) BOOL dragging, resetGesture;
 @property(nonatomic, strong) NSDictionary *position;
 @property(nonatomic, strong) NSButton *keyboard;
 @property(nonatomic, strong) CommandPanel *editor;
-@property(nonatomic, strong) NSTextField *field;
+@property(nonatomic, strong) NSTextView *field;
+@property(nonatomic, strong) NSScrollView *scroll;
+@property(nonatomic, strong) NSTextField *hint;
 @property(nonatomic) BOOL editing;
 - (void)alignEditor:(NSRect)rect screen:(NSScreen *)screen;
 - (void)submit:(id)sender;
@@ -131,10 +134,19 @@ static NSString *const PositionKey = @"PersonalNotchPositionV1";
     return rect;
 }
 
+// Tall enough for all of the text, up to half of the screen. After that it scrolls.
+- (double)editorHeight:(double)width screen:(NSRect)visible {
+    NSTextContainer *box = self.field.textContainer;
+    box.size = NSMakeSize(width - EditorLeft - EditorRight, CGFLOAT_MAX);
+    [self.field.layoutManager ensureLayoutForTextContainer:box];
+    double text = ceil(NSHeight([self.field.layoutManager usedRectForTextContainer:box]));
+    return bua_clamp(text + EditorPad * 2, 48, MAX(48, NSHeight(visible) / 2));
+}
+
 - (void)alignEditor:(NSRect)rect screen:(NSScreen *)screen {
     if (!self.editing || !screen) return;
     NSRect v = screen.visibleFrame;
-    double w = MIN(452, NSWidth(v) - 12), h = 48;
+    double w = MIN(452, NSWidth(v) - 12), h = [self editorHeight:w screen:v];
     double x = bua_panel_x(NSMidX(rect), w, NSMinX(v), NSMaxX(v));
     double y = NSMinY(rect) - h - 5;
     if (y < NSMinY(v)) y = NSMaxY(rect) + 5;
@@ -162,26 +174,49 @@ static NSString *const PositionKey = @"PersonalNotchPositionV1";
     box.layer.cornerRadius = 20;
     box.layer.borderWidth = 1;
     box.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
-    self.field = [[NSTextField alloc] initWithFrame:NSMakeRect(17, 13, 383, 22)];
+    NSRect area = NSInsetRect(box.bounds, 0, EditorPad);
+    area.origin.x = EditorLeft;
+    area.size.width -= EditorLeft + EditorRight;
+    self.scroll = [[NSScrollView alloc] initWithFrame:area];
+    self.scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.scroll.drawsBackground = NO;
+    self.scroll.hasVerticalScroller = YES;
+    self.scroll.autohidesScrollers = YES;
+    self.scroll.scrollerStyle = NSScrollerStyleOverlay;
+    self.field = [[NSTextView alloc] initWithFrame:self.scroll.contentView.bounds];
     self.field.autoresizingMask = NSViewWidthSizable;
-    self.field.bordered = NO;
+    self.field.verticallyResizable = YES;
+    self.field.horizontallyResizable = NO;
+    self.field.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    self.field.textContainer.widthTracksTextView = YES;
+    self.field.textContainer.lineFragmentPadding = 0;
+    self.field.textContainerInset = NSZeroSize;
     self.field.drawsBackground = NO;
-    self.field.focusRingType = NSFocusRingTypeNone;
+    self.field.richText = NO;
+    self.field.allowsUndo = YES;
     self.field.font = [NSFont systemFontOfSize:15];
     self.field.textColor = NSColor.whiteColor;
-    self.field.placeholderString = @"Type a command…";
-    self.field.usesSingleLineMode = YES;
-    self.field.lineBreakMode = NSLineBreakByClipping;
+    self.field.insertionPointColor = NSColor.whiteColor;
+    // Commands may hold names, paths and code, so type exactly what was typed.
+    self.field.automaticQuoteSubstitutionEnabled = NO;
+    self.field.automaticDashSubstitutionEnabled = NO;
+    self.field.automaticTextReplacementEnabled = NO;
+    self.field.automaticSpellingCorrectionEnabled = NO;
     self.field.delegate = self;
-    self.field.target = self;
-    self.field.action = @selector(submit:);
     [self.field setAccessibilityLabel:@"Command"];
-    [box addSubview:self.field];
+    self.scroll.documentView = self.field;
+    [box addSubview:self.scroll];
+    self.hint = [NSTextField labelWithString:@"Type a command…"];
+    self.hint.font = self.field.font;
+    self.hint.textColor = [NSColor colorWithWhite:1 alpha:0.42];
+    self.hint.frame = NSMakeRect(EditorLeft - 2, NSHeight(box.bounds) - EditorPad - 19, 300, 20);
+    self.hint.autoresizingMask = NSViewMinYMargin;
+    [box addSubview:self.hint];
     NSButton *send = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"arrow.up.circle.fill"
         accessibilityDescription:@"Send command"] target:self action:@selector(submit:)];
     send.bordered = NO;
     send.frame = NSMakeRect(411, 9, 30, 30);
-    send.autoresizingMask = NSViewMinXMargin;
+    send.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
     send.imageScaling = NSImageScaleProportionallyUpOrDown;
     send.contentTintColor = [NSColor colorWithRed:0.54 green:0.77 blue:1 alpha:1];
     [box addSubview:send];
@@ -199,13 +234,23 @@ static NSString *const PositionKey = @"PersonalNotchPositionV1";
     if (!self.editing) return;
     self.editing = NO;
     [self.editor orderOut:nil];
-    self.field.stringValue = @"";
+    self.field.string = @"";
+    [self.field.undoManager removeAllActions];
+    self.hint.hidden = NO;
     self.emit(Closed, 0, 0, NULL);
 }
 - (void)windowDidResignKey:(NSNotification *)note { [self dismiss]; }
-- (BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
-    if (selector == @selector(cancelOperation:)) { [self dismiss]; return YES; }
+- (void)textDidChange:(NSNotification *)note {
+    self.hint.hidden = self.field.string.length > 0;
+    [self alignEditor:self.window.frame screen:self.window.screen ?: NSScreen.screens.firstObject];
+    [self.field scrollRangeToVisible:self.field.selectedRange];
+}
+- (BOOL)textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
+    if (selector == @selector(cancelOperation:) || selector == @selector(complete:)) { [self dismiss]; return YES; }
     if (selector == @selector(insertNewline:) && !view.hasMarkedText) {
+        // Shift+Return starts a new line. Option+Return does too, through its own selector.
+        if (NSApp.currentEvent.type == NSEventTypeKeyDown &&
+            (NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift)) return NO;
         [self submit:nil];
         return YES;
     }
@@ -213,7 +258,7 @@ static NSString *const PositionKey = @"PersonalNotchPositionV1";
 }
 - (void)submit:(id)sender {
     if (!self.editing) return;
-    NSString *text = [self.field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *text = [self.field.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!text.length) { NSBeep(); return; }
     [self dismiss];
     self.emit(Submit, 0, 0, text.UTF8String);
