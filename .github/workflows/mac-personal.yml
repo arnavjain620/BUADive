@@ -1,7 +1,7 @@
 name: Personal Mac v5 build
 on:
   push:
-    branches: [mac-personal-v5, fix/personal-v5-bugs-and-speed]
+    branches: [mac-personal-v5, fix/personal-v5-bugs-and-speed, feat/personal-v5-smarter]
 permissions:
   contents: read
 concurrency:
