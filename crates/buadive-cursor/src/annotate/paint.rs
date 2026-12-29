@@ -320,7 +320,8 @@ pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens, 
                 .filter(|(i, _)| !(*i == of && matches!(item, AnnotationItem::Label { .. })))
                 .map(|(i, t)| at.shared(*t) * if i == of { 3. } else { 1. }).sum();
             let labels: f32 = placed.iter().map(|p| at.grown(4.).shared(p.at) * 6.).sum();
-            let lines = dots.iter().filter(|d| at.grown(2.).holds(**d)).count() as f32 * 250.;
+            // A hidden arrow is worse than a few hidden words of the page.
+            let lines = dots.iter().filter(|d| at.grown(2.).holds(**d)).count() as f32 * 1200.;
             (covers + labels + lines + busy(of, at), at)
         }).fold(None, |best: Option<(f32, Rect)>, next| if best.is_none_or(|b| next.0 + 1. < b.0) { Some(next) } else { best });
         if let Some((_, at)) = best { placed.push(Callout { of, at, lines }); }
@@ -561,7 +562,7 @@ pub fn sample() -> Result<Pixmap> {
         items.extend([
             AnnotationItem::Box { x: x + 54, y: 82, width: 142, height: 26, color: None, label: Some("This is the file you asked about".into()), fill_alpha: None },
             AnnotationItem::Circle { cx: x + 356, cy: 95, rx: 44, ry: Some(18), color: Some("orange".into()), label: Some("Sent in March".into()) },
-            arrow((x + 205, 206, x + 310, 226), None, &[], screen(0, 0), Some("red".into()), Some("Click here to change who can see it, then choose Only me".into())),
+            arrow((x + 205, 206, x + 310, 226), None, &[(x + 54, 82, x + 196, 108), (x + 312, 77, x + 400, 113)], screen(0, 0), Some("red".into()), Some("Click here to change who can see it, then choose Only me".into())),
             mark(MarkShape::Marker, (x + 57, 285, 134, 21), "", ""),
             mark(MarkShape::Underline, (x + 205, 285, 105, 20), "red", ""),
             mark(MarkShape::Strike, (x + 326, 285, 59, 20), "red", ""),
@@ -648,8 +649,10 @@ mod tests {
         let text = "Click here to change who can see it, then choose Only me";
         for to in [(205, 206, 310, 226), (10, 10, 90, 34), (1100, 20, 1190, 44), (560, 370, 640, 390), (20, 720, 120, 750), (1080, 720, 1190, 750)] {
             let item = arrow(to, None, &[], SCREEN(0, 0), None, Some(text.into()));
-            let labels = layout(&[&item], inter(true), SCREEN, &|_, _| 0.);
             let line = &strokes(&item)[0];
+            // Even if the page is busy everywhere but on top of the arrow.
+            let busy = |_: usize, a: Rect| if line.iter().any(|p| a.holds(*p)) { 0. } else { 900. };
+            let labels = layout(&[&item], inter(true), SCREEN, &busy);
             let hidden = line.iter().filter(|p| labels[0].at.holds(**p)).count();
             assert!(hidden <= 1 && labels[0].at.shared(Rect::from(to)) == 0., "{to:?}: {hidden} of {} points, {labels:?}", line.len());
         }
