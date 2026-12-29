@@ -163,6 +163,13 @@ impl VoiceEngine {
     }
 
     pub fn reload(&self, config: VoiceConfig) {
+        {
+            let mut ui = self.ui_state.write();
+            ui.ready = false;
+            ui.reloading = true;
+            ui.last_error = None;
+            ui.backend_label = "Loading speech model…".into();
+        }
         let _ = self.tx.send(VoiceCmd::Reload(config));
     }
 
@@ -437,6 +444,12 @@ fn run_with_config(
                         st.rms_level = 0.0;
                         st.waveform = [0.0; 16];
                         st.last_error = Some(format!("Mic error: {e:#}"));
+                    }
+                    if stt.failed() {
+                        listening_flag.store(false, Ordering::SeqCst);
+                        let mut st = ui.write();
+                        st.ready = false;
+                        st.last_error = Some(format!("{e:#}. Reload Parakeet in Voice settings."));
                     }
                     // If user did not mute, retry cleanly after a short backoff (e.g. USB mic reconnect)
                     if listening_flag.load(Ordering::SeqCst) {
@@ -1016,7 +1029,7 @@ fn run_continuous_listening(
     Ok(exit_reason)
 }
 
-fn is_cancel_command(text: &str) -> bool {
+pub fn is_cancel_command(text: &str) -> bool {
     let clean: String = text
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())

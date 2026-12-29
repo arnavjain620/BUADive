@@ -20,6 +20,14 @@ impl SpeechBackend {
         Ok(Self::Native(TranscribeEngine::load(dll, model, threads, vulkan)?))
     }
 
+    pub fn failed(&self) -> bool {
+        match self {
+            Self::Native(_) => false,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Mlx(e) => e.failed,
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Native(e) => format!("{} (transcribe.cpp {})", e.model_label(), e.version()),

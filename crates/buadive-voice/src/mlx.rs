@@ -33,7 +33,7 @@ pub struct Worker {
     pending: Vec<f32>,
     active: bool,
     latest: String,
-    failed: bool,
+    pub(crate) failed: bool,
 }
 
 impl Drop for Worker {

@@ -141,6 +141,8 @@ pub struct CompanionState {
     /// Speech model picked in Settings. It becomes active once its file is installed.
     speech_model: SpeechModel,
     speech_installed: bool,
+    mlx_selected: bool,
+    mlx_folder: TextEdit,
 
     live_word_steer: bool,
     text_steerer: IncrementalWordSteerer,
@@ -201,13 +203,17 @@ impl CompanionState {
             cli_startup: deps.harness.providers.startup_status_for(&cfg.provider),
             active_lens_label: None,
             speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
-            speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
+            speech_installed: cfg.voice.stt_model_path.starts_with("mlx:")
+                || SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
+            mlx_selected: cfg.voice.stt_model_path.starts_with("mlx:"),
+            mlx_folder: TextEdit::new(cfg.voice.stt_model_path.strip_prefix("mlx:")
+                .filter(|path| *path != "parakeet-v2").unwrap_or("")),
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
             settings_page: 0,
-            update_status: "Automatic updates enabled".into(),
+            update_status: "Personal build · manual updates".into(),
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -332,12 +338,14 @@ impl CompanionState {
             active_lens_label: None,
             speech_model: SpeechModel::Moonshine,
             speech_installed: true,
+            mlx_selected: false,
+            mlx_folder: TextEdit::new(""),
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
             settings_page: 0,
-            update_status: "Automatic updates enabled".into(),
+            update_status: "Personal build · manual updates".into(),
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -642,7 +650,8 @@ impl CompanionState {
 
     /// Switch the recognition language. A model that is not on disk yet only offers its download.
     fn choose_speech_model(&mut self, model: SpeechModel) {
-        if self.installing.is_some() || model == self.speech_model { return; }
+        if self.installing.is_some() || (!self.mlx_selected && model == self.speech_model) { return; }
+        self.mlx_selected = false;
         self.speech_model = model;
         self.setup_error = None;
         let path = model.installed_path();
@@ -653,13 +662,27 @@ impl CompanionState {
         }
     }
 
+    fn select_mlx(&mut self, cached: bool) {
+        if self.installing.is_some() { return; }
+        let spec = if cached { "parakeet-v2" } else { self.mlx_folder.text.trim() };
+        if spec.is_empty() || (!cached && !(spec.starts_with('/') || spec.starts_with("~/"))) {
+            self.toast = Some("Enter a local folder path beginning with / or ~/".into());
+            return;
+        }
+        self.cfg_snapshot.voice.stt_model_path = format!("mlx:{spec}");
+        self.mlx_selected = true;
+        self.setup_error = None;
+        self.activate_speech_model("selected");
+    }
+
     fn activate_speech_model(&mut self, status: &str) {
-        let label = self.speech_model.label();
+        let label = if self.mlx_selected { "Parakeet MLX" } else { self.speech_model.label() };
         self.cfg_snapshot.voice.enabled = true;
         self.speech_installed = true;
         self.commit_config(true);
         if let Some(d) = &self.deps {
             d.voice.reload(self.cfg_snapshot.voice.clone());
+            self.voice_ui.ready = false;
             self.voice_ui.last_error = None;
             self.voice_ui.backend_label = format!("Loading {label}…");
         }
@@ -667,6 +690,7 @@ impl CompanionState {
     }
 
     fn install_voice(&mut self) {
+        if self.mlx_selected { return; }
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
         let model = self.speech_model;
@@ -1053,7 +1077,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                 .child(
                     SegmentedControl::new(
                         &SpeechModel::ALL.map(SpeechModel::languages),
-                        SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
+                        SpeechModel::ALL.iter().position(|m| !s.mlx_selected && *m == s.speech_model),
                     )
                     .key("welcome-speech-model")
                     .fit()
@@ -2011,6 +2035,10 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
 
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
+    if s.mlx_selected {
+        let detail = s.voice_ui.last_error.as_deref().unwrap_or(&s.voice_ui.backend_label);
+        return panel.child(text(detail.to_owned()).w_full().wrap().color(text_muted()));
+    }
     let model = s.speech_model.label();
     if let Some(p) = s.installing {
         return panel.child(field_label(&format!("Installing {model}  ·  {p}%")))
@@ -2419,6 +2447,26 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
     }
 
     let mic_level_pct = (s.voice_ui.rms_level * 1800.0).clamp(4.0, 140.0);
+    let mlx_controls = cfg!(all(target_os = "macos", target_arch = "aarch64")).then(|| {
+        let cached = s.mlx_selected && s.cfg_snapshot.voice.stt_model_path == "mlx:parakeet-v2";
+        col().gap(6.).w_full()
+            .child(row().w_full().items_center().justify_between().gap(12.)
+                .child(field_label("Parakeet TDT v2 · English · local Hugging Face cache"))
+                .child(Button::new(if cached { "Reload Parakeet v2" } else { "Use Parakeet v2" })
+                    .variant(if cached { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                    .disabled(s.installing.is_some())
+                    .on_press(|s: &mut CompanionState| s.select_mlx(true)).build(k).key("mlx-cache")))
+            .child(row().w_full().items_center().gap(8.)
+                .child(el().grow(1.).min_w(0.).child(TextInput::new(&s.mlx_folder)
+                    .width(None).height(32.).placeholder("Local MLX folder with config.json and model.safetensors")
+                    .on_edit(|s: &mut CompanionState| &mut s.mlx_folder)
+                    .on_submit(|s: &mut CompanionState, _| s.select_mlx(false))
+                    .build(k).label("Custom Parakeet model folder")))
+                .child(Button::new(if s.mlx_selected && !cached { "Reload folder" } else { "Use folder" })
+                    .disabled(s.installing.is_some())
+                    .on_press(|s: &mut CompanionState| s.select_mlx(false)).build(k).key("mlx-local")))
+            .child(field_label("Uses the local parakeet-mlx environment. No model download."))
+    });
     let voice_card = section_card(
         "Microphone",
         col()
@@ -2505,7 +2553,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), or Qwen3-ASR (ID+EN). All run locally.")
+                                text("Choose a local speech model. Switching reloads the recognizer.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
@@ -2514,7 +2562,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     .child(
                         SegmentedControl::new(
                             &SpeechModel::ALL.map(SpeechModel::languages),
-                            SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
+                            SpeechModel::ALL.iter().position(|m| !s.mlx_selected && *m == s.speech_model),
                         )
                         .key("seg-speech-model")
                         .fit()
@@ -2522,6 +2570,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                         .build(k),
                     ),
             )
+            .children(mlx_controls)
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",
@@ -2613,7 +2662,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Compact monotone pill with expandable/hideable output drawer, or Full Detailed HUD. Click the notch to switch anytime.")
+                                text(if cfg!(target_os = "macos") {
+                                    "Drag to move. Option-click to dock. Click the keyboard or press ⌥⇧T to type."
+                                } else { "Click the notch to switch between compact and detailed views." })
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
@@ -2948,7 +2999,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
                     .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
                     .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
-                        else { "Checks every six hours. Installed copies update when you quit." }))
+                        else { "Personal build. Download updated DMGs from your fork’s Actions tab." }))
                     .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
                         .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
                         .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
@@ -3681,7 +3732,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     if open_req { pulse_handle.open(); }
                     if (running || listening) && !was_active { crate::notch::wake(); }
                     let pulse_voice = pulse_deps.voice.ui_state();
-                    let next = (pulse_voice.ready, pulse_voice.last_error.clone());
+                    let next = (pulse_voice.ready, pulse_voice.last_error.clone(), pulse_voice.backend_label.clone());
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     voice_state = Some(next);
                     // Voice can change this setting. Without this, the next save here would undo it.
