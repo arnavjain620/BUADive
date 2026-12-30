@@ -135,6 +135,21 @@ fn again<'a>(snap: &'a UiSnapshot, list: &UiNode) -> Option<&'a UiNode> {
         .min_by_key(|n| (n.center().0 - x).abs() + (n.center().1 - y).abs())
 }
 
+/// "budget.csv" is the file in the folder on screen, if there is one.
+pub(crate) fn in_open_folder(path: &str, snap: Option<&UiSnapshot>) -> String {
+    let name = path.trim();
+    let near = || {
+        if name.is_empty() || name == "." || name.starts_with(['/', '~']) || name.contains(':') {
+            return None;
+        }
+        let shown = std::path::Path::new(snap?.path.as_deref()?);
+        let folder = if shown.is_dir() { shown } else { shown.parent()? };
+        let file = folder.join(name.trim_start_matches("./"));
+        file.exists().then(|| file.to_string_lossy().into_owned())
+    };
+    near().unwrap_or_else(|| path.to_string())
+}
+
 /// Said after putting a window on one half: with Stage Manager on, the other app's window leaves.
 #[cfg(target_os = "macos")]
 pub(crate) async fn stage_manager_note() -> &'static str {
@@ -452,6 +467,12 @@ mod tests {
         assert_ne!(front_tab(5, &tabs(3, 5)), Some(own.clone()), "the user opened a tab");
         assert_ne!(front_tab(6, &tabs(3, 4)), Some(own), "another window");
         assert_eq!(front_tab(5, &tabs(9, 4)), None);
+        let here = UiSnapshot { path: Some(env!("CARGO_MANIFEST_DIR").into()), ..Default::default() };
+        assert_eq!(in_open_folder("Cargo.toml", Some(&here)), concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+        for other in ["/etc/hosts", "~/x.txt", "Downloads", ""] {
+            assert_eq!(in_open_folder(other, Some(&here)), other);
+        }
+        assert_eq!(in_open_folder("Cargo.toml", None), "Cargo.toml");
         assert_eq!(site("https://www.youtube.com/results?q=a"), site("https://youtube.com"));
         assert_ne!(site("https://apple.com/mac"), site("https://support.apple.com"));
         assert_eq!(site("x-apple.systempreferences:com.apple.wifi"), "");

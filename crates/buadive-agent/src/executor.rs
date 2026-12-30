@@ -825,7 +825,7 @@ impl ToolExecutor {
             "open_path" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 summary = format!("Opening {}", short_label(path, 22));
-                output = AppCatalog::open_path(path)?;
+                output = AppCatalog::open_path(&crate::mac_controls::in_open_folder(path, last_snap))?;
                 need_dom_refresh = true;
                 settle_ms = 85;
             }
@@ -843,7 +843,8 @@ impl ToolExecutor {
                     .unwrap_or_else(|| {
                         path.is_some_and(|p| p.trim().eq_ignore_ascii_case("downloads"))
                     });
-                let (folder, wanted) = (path.map(str::to_string), query.map(str::to_string));
+                let folder = path.map(|p| crate::mac_controls::in_open_folder(p, last_snap));
+                let wanted = query.map(str::to_string);
                 let (root, entries) = crate::mac_controls::files(move || {
                     AppCatalog::list_files_sorted(folder.as_deref(), wanted.as_deref(), 30, sort_newest)
                 }).await?;
@@ -874,7 +875,7 @@ impl ToolExecutor {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(1500) as usize;
                 summary = format!("Reading {}", short_label(path, 22));
-                let file = path.to_string();
+                let file = crate::mac_controls::in_open_folder(path, last_snap);
                 output = crate::mac_controls::files(move || AppCatalog::read_file_preview(&file, max_chars)).await?;
             }
 

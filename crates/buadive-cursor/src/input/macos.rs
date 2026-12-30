@@ -214,6 +214,10 @@ fn check_target(expected: isize, x: i32, y: i32) -> Result<()> {
     let (id, pid) = buadive_uia::window_at(x, y)
         .ok_or_else(|| anyhow!("Point ({x},{y}) is outside any visible window."))?;
     if expected != 0 && id != expected && buadive_uia::window_pid(expected) != Some(pid) {
+        let above = buadive_uia::window_info(id).map(|w| w.process_name).unwrap_or_default();
+        if matches!(above.as_str(), "UserNotificationCenter" | "SecurityAgent" | "CoreServicesUIAgent") {
+            bail!("A macOS message covers ({x},{y}). Only the user may answer it: don't click it. If you can't reach the goal another way, say in done that a macOS message is in the way and has to be answered first.");
+        }
         let bounds = buadive_uia::window_info(expected)
             .map(|w| format!(" [{},{}..{},{}]", w.rect.left, w.rect.top, w.rect.right, w.rect.bottom))
             .unwrap_or_default();

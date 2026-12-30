@@ -4145,11 +4145,11 @@ impl AgentHarness {
                     if model_executed_actions == 0
                         && unexecuted_done_rejects == 0
                         && !self.hub.is_cancelled()
-                        && should_reject_unexecuted_done(&input.text, &summary)
+                        && (should_reject_unexecuted_done(&input.text, &summary) || gave_up_untried(&summary))
                     {
                         unexecuted_done_rejects += 1;
                         rejected_answer = Some(summary.clone());
-                        recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/pastes/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
+                        recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/pastes/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now! read_file, list_files, open_path, open_app and the other steps do work on this computer: try one before saying you can't.".into();
                         self.traces.push_event(
                             &run_id,
                             TraceEvent::new(
@@ -4851,11 +4851,11 @@ impl AgentHarness {
                             if model_executed_actions == 0
                                 && unexecuted_done_rejects == 0
                                 && !self.hub.is_cancelled()
-                                && should_reject_unexecuted_done(&input.text, &final_summary)
+                                && (should_reject_unexecuted_done(&input.text, &final_summary) || gave_up_untried(&final_summary))
                             {
                                 unexecuted_done_rejects += 1;
                                 rejected_answer = Some(final_summary.clone());
-                                recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
+                                recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now! read_file, list_files, open_path, open_app and the other steps do work on this computer: try one before saying you can't.".into();
                                 break;
                             }
                             // If a canvas visual review admits an uncolored/unfinished part while we still
@@ -7923,6 +7923,7 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         "sign in",
         "log in",
         "missing",
+        "already",
     ];
     if truthful_blocker.iter().any(|p| sum_low.contains(p)) {
         return false;
@@ -7984,6 +7985,16 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
+    // These only ask for a change when they open the request: "set the country", not "a set of".
+    let asks_change = match tokens.as_slice() {
+        ["set" | "change" | "rename" | "move" | "reserve" | "remove" | "untick" | "tick" | "switch", ..] => true,
+        ["turn", "on" | "off", ..] => true,
+        ["add", next, ..] => *next != "up",
+        _ => false,
+    };
+    if asks_change {
+        return true;
+    }
     for (i, &tok) in tokens.iter().enumerate() {
         if ACTION_VERBS.contains(&tok) {
             return true;
@@ -7996,6 +8007,14 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         }
     }
     false
+}
+
+/// Some models say they can't open or read something without having tried.
+fn gave_up_untried(summary: &str) -> bool {
+    let low = summary.to_ascii_lowercase().replace('’', "'");
+    ["can't", "cannot", "unable to", "not able to"]
+        .iter()
+        .any(|no| ["read", "open", "access"].iter().any(|verb| low.contains(&format!("{no} {verb}"))))
 }
 
 /// Detects when the model claims a requested document, link, file, or control is absent
@@ -8130,6 +8149,13 @@ fn rejects_zero_action_hallucinated_done_for_action_goals() {
     ] {
         assert!(!should_reject_unexecuted_done("click the purple download button", honest), "{honest}");
     }
+    let country = "set the shipping country to new zealand";
+    assert!(should_reject_unexecuted_done(country, "Set the shipping country to New Zealand."));
+    assert!(!should_reject_unexecuted_done(country, "It is already New Zealand."));
+    assert!(!should_reject_unexecuted_done("add up the q1 numbers", "Q1 adds up to 1,204."));
+    assert!(!should_reject_unexecuted_done("what is a set of numbers called", "A set."));
+    assert!(gave_up_untried("I can’t read budget.csv in this read-only desktop session."));
+    assert!(!gave_up_untried("Couldn't open Foobarzilla: it isn't installed."));
 }
 
 #[test]

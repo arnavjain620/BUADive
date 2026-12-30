@@ -791,7 +791,7 @@ fn codex_reasoning_summary(effort: ReasoningEffort) -> &'static str {
 }
 
 fn codex_base_instructions(system_prompt: &str) -> String {
-    let contract = format!("Produce ONLY one raw JSON object for the external BUA Dive {} desktop runner. BUA Dive executes all desktop actions after you respond. Never invoke built-in shell, file, patch, or MCP tools.", buadive_core::paths::OS);
+    let contract = format!("Produce ONLY one raw JSON object for the external BUA Dive {} desktop runner. BUA Dive executes all desktop actions after you respond. Never invoke built-in shell, file, patch, or MCP tools. The actions described below, such as read_file, list_files and open_path, are not those tools: write them as JSON steps, and BUA Dive runs them on this computer and sends you the result. Your own sandbox does not limit them.", buadive_core::paths::OS);
     if system_prompt.trim().is_empty() {
         contract
     } else {
