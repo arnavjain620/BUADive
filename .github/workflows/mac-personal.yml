@@ -2,6 +2,7 @@ name: Personal Mac v5 build
 on:
   push:
     branches: [mac-personal-v5, fix/personal-v5-bugs-and-speed, feat/personal-v5-smarter]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
