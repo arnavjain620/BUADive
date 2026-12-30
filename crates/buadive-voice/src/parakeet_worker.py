@@ -53,6 +53,9 @@ class Decoder:
         from parakeet_mlx import from_pretrained
         from parakeet_mlx.audio import get_logmel
         self.mx, self.np, self.mel = mx, np, get_logmel
+        # Every preview is longer than the last, so its buffers can't be used again. Without a limit
+        # MLX kept 4 GB of them, which pushed the model itself out of memory on an 8 GB Mac.
+        mx.set_cache_limit(64 << 20)
         self.model = from_pretrained(str(folder))
         if self.model.preprocessor_config.sample_rate != RATE:
             raise ValueError("Parakeet must accept 16 kHz audio")
@@ -61,6 +64,7 @@ class Decoder:
         self.reset()
         # The first pass compiles the GPU code. Do it before the user speaks.
         self.decode(bytes(RATE * 4))
+        mx.clear_cache()
 
     def reset(self):
         self.audio.clear()
