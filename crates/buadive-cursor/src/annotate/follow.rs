@@ -5,7 +5,6 @@ use crate::panel::monitor_at;
 use crate::placement::{Cells, ScreenMap, CELL};
 use crate::screenshot::capture_without;
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// This app's own windows are not part of the page.
@@ -14,36 +13,79 @@ const OURS: &[&str] = &[super::TITLE, crate::caption::TITLE, "BUADive Cursor"];
 const STILL: Duration = Duration::from_millis(160);
 /// How often to look when nothing was scrolled. Pages also change with a key or a click.
 const LOOK: Duration = Duration::from_millis(700);
-/// Content beside and above a mark that is compared as well. Lines of text look alike, so more of
-/// them tells them apart.
-const AROUND: (i32, i32) = (60, 24);
-const SAMPLES: f32 = 1500.;
-/// How alike two places have to be, where 1 is the same. Nothing has to be searched for above `SAME`,
-/// and different lines of text reach about 0.8.
-const SAME: f32 = 0.93;
-const FOUND: f32 = 0.85;
+/// Content above and below a mark that is compared as well.
+const ABOVE: i32 = 16;
+/// Content beside it, for marks on too little to recognise. What is beside a mark may not scroll with it.
+const BESIDE: [i32; 3] = [0, 30, 60];
+const SAMPLES: f32 = 3000.;
+/// Detail is what differs from its surroundings within this many points.
+const FINE: usize = 6;
+/// How alike two places have to be, where 1 is the same. The right place reaches 0.7 or more even
+/// between pixels, and other lines of text stay below 0.5.
+const FOUND: f32 = 0.6;
+/// Enough to look closer, when only some of the samples were compared.
+const MAYBE: f32 = 0.35;
 /// Enough to stay when the page was not scrolled, such as under a menu.
-const STAY: f32 = 0.5;
+const STAY: f32 = 0.45;
+/// Places this close to the best one may be the right one as well.
+const TIE: f32 = 0.05;
 
-/// The brightness of a display, at one sample for every point.
+/// How far something moved, in points.
+type Shift = (i32, i32);
+
+fn close(a: Shift, b: Shift) -> bool {
+    (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2
+}
+
+/// The fine detail of a display, at one sample for every point.
 struct View {
     screen: Area,
     cols: i32,
     rows: i32,
-    luma: Vec<u8>,
+    detail: Vec<f32>,
 }
 
 impl View {
     fn new(screen: Area, bgra: &[u8], cols: i32, rows: i32) -> Self {
         let luma = bgra.chunks_exact(4)
-            .map(|p| ((u32::from(p[0]) + 6 * u32::from(p[1]) + 3 * u32::from(p[2])) / 10) as u8).collect();
-        Self { screen, cols, rows, luma }
+            .map(|p| ((u32::from(p[0]) + 6 * u32::from(p[1]) + 3 * u32::from(p[2])) / 10) as f32).collect();
+        Self { screen, cols, rows, detail: fine(luma, cols as usize, rows as usize) }
     }
 
     fn at(&self, x: i32, y: i32) -> Option<f32> {
         let inside = (0..self.cols).contains(&x) && (0..self.rows).contains(&y);
-        inside.then(|| f32::from(self.luma[(y * self.cols + x) as usize]))
+        inside.then(|| self.detail[(y * self.cols + x) as usize])
     }
+}
+
+/// Takes away the average along each row and then along each column nearby. Letters and icons are
+/// left. Window edges, the bands that all lines of text share and soft backgrounds are gone, since
+/// they look the same wherever the page is.
+fn fine(mut v: Vec<f32>, cols: usize, rows: usize) -> Vec<f32> {
+    if cols == 0 || rows == 0 { return v; }
+    let n = (2 * FINE + 1) as f32;
+    for row in v.chunks_exact_mut(cols) {
+        let old = row.to_vec();
+        let mut sum: f32 = (0..=2 * FINE).map(|i| old[i.saturating_sub(FINE).min(cols - 1)]).sum();
+        for x in 0..cols {
+            row[x] = old[x] - sum / n;
+            sum += old[(x + FINE + 1).min(cols - 1)] - old[x.saturating_sub(FINE)];
+        }
+    }
+    let row = |y: usize| y.min(rows - 1) * cols;
+    let mut sum = vec![0f32; cols];
+    for i in 0..=2 * FINE {
+        let at = row(i.saturating_sub(FINE));
+        for (s, p) in sum.iter_mut().zip(&v[at..at + cols]) { *s += p; }
+    }
+    let mut out = Vec::with_capacity(v.len());
+    for y in 0..rows {
+        let at = row(y);
+        out.extend(v[at..at + cols].iter().zip(&sum).map(|(p, s)| p - s / n));
+        let (next, last) = (row(y + FINE + 1), row(y.saturating_sub(FINE)));
+        for (x, s) in sum.iter_mut().enumerate() { *s += v[next + x] - v[last + x]; }
+    }
+    out
 }
 
 /// Takes a picture of the display at a point.
@@ -63,23 +105,25 @@ struct Print {
 impl Print {
     /// `None` where there is too little to recognise.
     fn new(view: &View, area: paint::Rect) -> Option<Self> {
-        let (l, t) = (area.l as i32 - view.screen.0 - AROUND.0, area.t as i32 - view.screen.1 - AROUND.1);
-        let (r, b) = (area.r as i32 - view.screen.0 + AROUND.0, area.b as i32 - view.screen.1 + AROUND.1);
-        let step = ((((r - l) * (b - t)) as f32 / SAMPLES).sqrt().ceil() as i32).max(1);
-        let points: Vec<_> = (t..b).step_by(step as usize)
-            .flat_map(|y| (l..r).step_by(step as usize).map(move |x| (x, y)))
-            .filter_map(|(x, y)| Some((x, y, view.at(x, y)?))).collect();
-        let n = points.len() as f32;
-        let mean = points.iter().map(|p| p.2).sum::<f32>() / n.max(1.);
-        let spread = points.iter().map(|p| (p.2 - mean).powi(2)).sum::<f32>() / n.max(1.);
-        (n >= 60. && spread > 30.).then_some(Self { points, screen: view.screen })
+        BESIDE.into_iter().find_map(|beside| {
+            let (l, t) = (area.l as i32 - view.screen.0 - beside, area.t as i32 - view.screen.1 - ABOVE);
+            let (r, b) = (area.r as i32 - view.screen.0 + beside, area.b as i32 - view.screen.1 + ABOVE);
+            let (l, t, r, b) = (l.max(0), t.max(0), r.min(view.cols), b.min(view.rows));
+            if r <= l || b <= t { return None; }
+            let step = ((((r - l) * (b - t)) as f32 / SAMPLES).sqrt().ceil() as i32).max(1);
+            let points: Vec<_> = (t..b).step_by(step as usize)
+                .flat_map(|y| (l..r).step_by(step as usize).map(move |x| (x, y)))
+                .filter_map(|(x, y)| Some((x, y, view.at(x, y)?))).collect();
+            let seen = points.iter().filter(|p| p.2.abs() > 8.).count() as i32 * step * step;
+            (seen >= 120).then_some(Self { points, screen: view.screen })
+        })
     }
 
-    /// How alike the content is this many points away, from -1 to 1. Changes in colour or
-    /// brightness, such as under the pointer, matter little.
-    fn alike(&self, view: &View, dx: i32, dy: i32) -> f32 {
+    /// How alike the content is this far away, from -1 to 1, by one in `skip` samples. Changes in
+    /// colour or brightness, such as under the pointer, matter little.
+    fn alike(&self, view: &View, (dx, dy): Shift, skip: usize) -> f32 {
         let (mut n, mut a, mut b, mut aa, mut bb, mut ab) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
-        for &(x, y, was) in &self.points {
+        for &(x, y, was) in self.points.iter().step_by(skip) {
             let Some(is) = view.at(x + dx, y + dy) else { continue };
             n += 1.;
             a += was;
@@ -88,37 +132,50 @@ impl Print {
             bb += is * is;
             ab += was * is;
         }
-        if n < self.points.len() as f32 * 0.6 { return -1.; }
+        if n < (self.points.len() / skip) as f32 * 0.6 { return -1.; }
         let spread = ((aa - a * a / n) * (bb - b * b / n)).max(0.).sqrt();
-        if spread / n < 4. { return 0.; }
+        if spread / n < 1. { return 0.; }
         (ab - a * b / n) / spread
     }
 
-    /// Where the content is now, in points from where it was. `others` is where other marks went.
-    fn find(&self, view: &View, now: (i32, i32), slide: i32, others: Option<(i32, i32)>, scrolled: bool) -> Option<(i32, i32)> {
-        if view.screen != self.screen { return None; }
-        let here = self.alike(view, now.0, now.1);
-        if here >= SAME { return Some(now); }
-        // Rows that repeat look the same, so stay together with the other marks.
-        if let Some(at) = others && self.alike(view, at.0, at.1) >= FOUND { return Some(at); }
-        let mut best = (FOUND, None);
+    /// How far the content may have moved, best first. There are several where it repeats, and none
+    /// where it is gone.
+    fn find(&self, view: &View, now: Shift, slide: i32, scrolled: bool) -> Vec<Shift> {
+        if !scrolled && self.alike(view, now, 1) >= STAY { return vec![now]; }
         let sides = if slide == 0 { vec![0] } else { vec![0, slide] };
-        for dx in sides {
-            for dy in -view.rows..=view.rows {
-                let alike = self.alike(view, dx, dy);
-                if alike > best.0 { best = (alike, Some((dx, dy))); }
-            }
-        }
-        best.1.or((!scrolled && here >= STAY).then_some(now))
+        let mut found: Vec<(f32, Shift)> = sides.into_iter()
+            .flat_map(|dx| (-view.rows..=view.rows).map(move |dy| (dx, dy)))
+            .filter(|at| self.alike(view, *at, 5) >= MAYBE)
+            .map(|at| (self.alike(view, at, 1), at)).filter(|f| f.0 >= FOUND).collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let best = found.first().map_or(0., |f| f.0);
+        found.into_iter().take_while(|f| f.0 >= best - TIE).map(|f| f.1).collect()
+    }
+}
+
+/// Something that a mark is attached to. An arrow from one thing to another has two.
+struct Spot {
+    mark: usize,
+    /// Where an arrow starts.
+    tail: bool,
+    center: (f32, f32),
+    print: Option<Print>,
+    /// Checks in a row that did not find the content.
+    misses: u8,
+    at: Option<Shift>,
+}
+
+impl Spot {
+    /// How far away another one is. Things above each other scroll together more often.
+    fn far(&self, other: &Self) -> f32 {
+        (self.center.0 - other.center.0).abs() * 3. + (self.center.1 - other.center.1).abs()
     }
 }
 
 pub struct Follow {
     /// What the page looked like without marks, and which display it is on.
     map: Option<(ScreenMap, Area)>,
-    prints: Vec<Option<Rc<Print>>>,
-    /// Checks in a row that did not find the content.
-    misses: Vec<u8>,
+    spots: Vec<Spot>,
     /// The page is moving, so nothing should point at it.
     pub scrolling: bool,
     scrolls: u32,
@@ -131,7 +188,7 @@ pub struct Follow {
 impl Default for Follow {
     fn default() -> Self {
         let now = Instant::now();
-        Self { map: None, prints: vec![], misses: vec![], scrolling: false, scrolls: 0, scrolled: now, looked: now, front: None }
+        Self { map: None, spots: vec![], scrolling: false, scrolls: 0, scrolled: now, looked: now, front: None }
     }
 }
 
@@ -144,11 +201,11 @@ fn front_window() -> Option<(isize, i32)> {
 }
 
 impl Follow {
-    /// Remembers what the new marks are on, and fits the ones placed by eye to it.
-    pub fn start(&mut self, items: &mut [AnnotationItem], rough: &[usize], append: bool) {
-        if !append {
-            self.prints.clear();
-            self.misses.clear();
+    /// Remembers what the new marks are on, and fits the ones placed by eye to it. `first` is the
+    /// index of the first new mark.
+    pub fn start(&mut self, items: &mut [AnnotationItem], rough: &[usize], first: usize) {
+        if first == 0 {
+            self.spots.clear();
             self.front = front_window();
         }
         let (x, y) = items.first().map(|i| paint::target(i)).map_or((0, 0), |a| (((a.l + a.r) / 2.) as i32, ((a.t + a.b) / 2.) as i32));
@@ -160,9 +217,14 @@ impl Follow {
         if let Some((map, screen)) = &self.map {
             for i in rough { if let Some(item) = items.get_mut(*i) { fit_item(item, map, *screen); } }
         }
-        for item in items.iter() {
-            self.prints.push(seen.as_ref().and_then(|(view, _)| Print::new(view, paint::target(item))).map(Rc::new));
-            self.misses.push(0);
+        for (i, item) in items.iter().enumerate() {
+            for (tail, area) in paint::attached(item) {
+                self.spots.push(Spot {
+                    mark: first + i, tail, center: ((area.l + area.r) / 2., (area.t + area.b) / 2.),
+                    print: seen.as_ref().and_then(|(view, _)| Print::new(view, area)),
+                    misses: 0, at: Some((0, 0)),
+                });
+            }
         }
         (self.scrolls, self.scrolling, self.looked) = (scroll_events(), false, Instant::now());
     }
@@ -191,34 +253,72 @@ impl Follow {
     }
 
     fn find(&mut self, marks: &mut [Mark], settled: bool) -> bool {
-        let Some(print) = self.prints.iter().flatten().next() else { return false };
-        let Some((view, _)) = look(print.screen.0 + 1, print.screen.1 + 1) else { return false };
+        let mut views: Vec<View> = Vec::new();
+        for print in self.spots.iter().filter_map(|s| s.print.as_ref()) {
+            if views.iter().any(|v| v.screen == print.screen) { continue; }
+            let Some((view, _)) = look(print.screen.0 + 1, print.screen.1 + 1) else { return false };
+            // The displays were rearranged.
+            if view.screen != print.screen { return false; }
+            views.push(view);
+        }
         let slide = match (self.front, front_window()) {
             (Some(was), Some(is)) if was.0 == is.0 => is.1 - was.1,
             _ => 0,
         };
-        let was: Vec<_> = marks.iter().map(|m| m.moved).collect();
-        let mut common = None;
-        for ((mark, print), misses) in marks.iter_mut().zip(&self.prints).zip(&mut self.misses) {
-            let Some(print) = print else { continue };
-            match print.find(&view, mark.moved.unwrap_or((0, 0)), slide, common, settled) {
-                Some(at) => {
-                    (mark.moved, *misses) = (Some(at), 0);
-                    common = common.or(Some(at));
-                }
+        if views.is_empty() { return false; }
+        self.settle(&views, slide, settled);
+        let mut moved = false;
+        // The tail of an arrow comes after its tip.
+        for spot in &self.spots {
+            let Some(mark) = marks.get_mut(spot.mark) else { continue };
+            let was = (mark.moved, mark.tail);
+            if !spot.tail { mark.moved = spot.at; }
+            if spot.tail || !self.spots.iter().any(|s| s.mark == spot.mark && s.tail) { mark.tail = spot.at; }
+            moved |= was != (mark.moved, mark.tail);
+        }
+        moved
+    }
+
+    /// Finds out where everything is now.
+    fn settle(&mut self, views: &[View], slide: i32, settled: bool) {
+        let found: Vec<Option<Vec<Shift>>> = self.spots.iter().map(|s| {
+            let print = s.print.as_ref()?;
+            let view = views.iter().find(|v| v.screen == print.screen)?;
+            Some(print.find(view, s.at.unwrap_or((0, 0)), slide, settled))
+        }).collect();
+        // Those that can only be in one place.
+        let sure: Vec<(usize, Shift)> = found.iter().enumerate().filter_map(|(i, f)| {
+            let f = f.as_ref()?;
+            let best = *f.first()?;
+            f.iter().all(|at| close(*at, best)).then_some((i, best))
+        }).collect();
+        let nearest = |i: usize, among: &mut dyn Iterator<Item = usize>| among.filter(|o| *o != i)
+            .min_by(|a, b| self.spots[i].far(&self.spots[*a]).total_cmp(&self.spots[i].far(&self.spots[*b])));
+        let picked: Vec<Option<Shift>> = found.iter().enumerate().map(|(i, f)| {
+            let f = f.as_ref()?;
+            let best = *f.first()?;
+            if f.iter().all(|at| close(*at, best)) { return Some(best); }
+            // Rows that repeat look the same, so go where the nearest other mark went.
+            let with = nearest(i, &mut sure.iter().map(|s| s.0)).and_then(|o| sure.iter().find(|s| s.0 == o)).map(|s| s.1);
+            let now = self.spots[i].at.unwrap_or((0, 0));
+            [with, Some(now)].into_iter().flatten().find_map(|w| f.iter().find(|at| close(**at, w)).copied()).or(Some(best))
+        }).collect();
+        // Marks on blank areas go with the nearest one that is not.
+        let guides: Vec<Option<usize>> = (0..self.spots.len())
+            .map(|i| if found[i].is_some() { None } else { nearest(i, &mut (0..found.len()).filter(|o| found[*o].is_some())) }).collect();
+        for ((spot, found), picked) in self.spots.iter_mut().zip(&found).zip(picked) {
+            if found.is_none() { continue; }
+            if picked.is_some() {
+                (spot.at, spot.misses) = (picked, 0);
+            } else {
                 // Without a scroll, something may only be passing over it.
-                None => {
-                    *misses = misses.saturating_add(1);
-                    if settled || *misses >= 2 { mark.moved = None; }
-                }
+                spot.misses = spot.misses.saturating_add(1);
+                if settled || spot.misses >= 2 { spot.at = None; }
             }
         }
-        // Marks on blank areas go with the others.
-        let all_gone = marks.iter().zip(&self.prints).all(|(m, p)| p.is_none() || m.moved.is_none());
-        for (mark, print) in marks.iter_mut().zip(&self.prints) {
-            if print.is_none() { mark.moved = if all_gone { None } else { common.or(mark.moved) }; }
+        for (i, guide) in guides.into_iter().enumerate() {
+            if let Some(guide) = guide { self.spots[i].at = self.spots[guide].at; }
         }
-        was.iter().zip(marks.iter()).any(|(was, mark)| *was != mark.moved)
     }
 }
 
@@ -312,21 +412,84 @@ mod tests {
         View::new((0, 0, COLS, ROWS), &page(scroll), COLS, ROWS)
     }
 
+    fn spot(view: &View, mark: usize, (l, t, r, b): (f32, f32, f32, f32)) -> Spot {
+        let print = Print::new(view, paint::Rect { l, t, r, b });
+        Spot { mark, tail: false, center: ((l + r) / 2., (t + b) / 2.), print, misses: 0, at: Some((0, 0)) }
+    }
+
     #[test]
     fn a_mark_is_found_again_after_scrolling_and_hidden_when_its_content_is_gone() {
         let area = paint::Rect { l: 100., t: 144., r: 165., b: 153. };
         let print = Print::new(&view(0), area).unwrap();
-        let find = |view: &View| print.find(view, (0, 0), 0, None, true);
+        let find = |view: &View| print.find(view, (0, 0), 0, true).first().copied();
         assert_eq!(find(&view(0)), Some((0, 0)));
         for scroll in [1, 16, 45, -60] {
             assert_eq!(find(&view(scroll)), Some((0, -scroll)), "{scroll}");
         }
         assert_eq!(find(&view(2000)), None);
         // A darker page is still the same page.
-        let mut dark = view(16);
-        for p in &mut dark.luma { *p = *p / 2 + 10; }
-        assert_eq!(find(&dark), Some((0, -16)));
-        assert!(Print::new(&view(0), paint::Rect { l: 361., t: 100., r: 380., b: 110. }).is_none(), "nothing to recognise there");
+        let dark: Vec<u8> = page(16).iter().map(|p| p / 2 + 10).collect();
+        assert_eq!(find(&View::new((0, 0, COLS, ROWS), &dark, COLS, ROWS)), Some((0, -16)));
+        assert!(Print::new(&view(0), paint::Rect { l: 375., t: 100., r: 390., b: 110. }).is_none(), "nothing to recognise there");
+    }
+
+    /// A list that scrolls beside a part of the window that does not.
+    #[test]
+    fn marks_in_a_list_leave_the_ones_beside_it_where_they_are() {
+        let window = |scroll: i32| {
+            let (list, still) = (page(scroll), page(0));
+            let mut bgra = still.clone();
+            for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
+                let x = i as i32 % COLS;
+                if x < 150 { p.copy_from_slice(&list[i * 4..][..4]); }
+                // The edge of the list, which a mark on a row goes over.
+                if x == 150 || x == 36 { p.fill(0); }
+            }
+            View::new((0, 0, COLS, ROWS), &bgra, COLS, ROWS)
+        };
+        let before = window(0);
+        let mut follow = Follow {
+            spots: vec![
+                spot(&before, 0, (200., 144., 280., 152.)),
+                spot(&before, 1, (30., 140., 154., 156.)),
+                spot(&before, 2, (30., 204., 154., 220.)),
+                // On nothing, beside the list.
+                spot(&before, 3, (2., 150., 3., 151.)),
+            ],
+            ..Follow::default()
+        };
+        follow.spots[3].print = None;
+        let mut check = |scroll: i32, want: [Option<Shift>; 4]| {
+            follow.settle(&[window(scroll)], 0, true);
+            assert_eq!(follow.spots.iter().map(|s| s.at).collect::<Vec<_>>(), want, "{scroll}");
+        };
+        check(48, [Some((0, 0)), Some((0, -48)), Some((0, -48)), Some((0, -48))]);
+        check(23, [Some((0, 0)), Some((0, -23)), Some((0, -23)), Some((0, -23))]);
+        check(3000, [Some((0, 0)), None, None, None]);
+        check(0, [Some((0, 0)); 4]);
+    }
+
+    /// Set `BUADIVE_SCROLL` to a folder to try real screenshots: `before.bgra`, `after.bgra` and
+    /// `marks`, with the width and height and then the area and expected shift of each mark.
+    #[test]
+    fn marks_follow_real_pages() {
+        let Ok(dir) = std::env::var("BUADIVE_SCROLL") else { return };
+        let read = |name: &str| std::fs::read(format!("{dir}/{name}")).unwrap();
+        let marks: Vec<Vec<i32>> = String::from_utf8(read("marks")).unwrap().lines()
+            .map(|l| l.split_whitespace().map(|v| v.parse().unwrap()).collect()).collect();
+        let (w, h) = (marks[0][0], marks[0][1]);
+        let [before, after] = ["before.bgra", "after.bgra"].map(|name| View::new((0, 0, w, h), &read(name), w, h));
+        let spots = marks[1..].iter().enumerate()
+            .map(|(i, m)| spot(&before, i, (m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32))).collect();
+        let mut follow = Follow { spots, ..Follow::default() };
+        let start = Instant::now();
+        follow.settle(&[after], 0, true);
+        println!("{:?} for {} marks", start.elapsed(), follow.spots.len());
+        for (spot, m) in follow.spots.iter().zip(&marks[1..]) {
+            println!("{m:?}: {:?}, recognisable: {}", spot.at, spot.print.is_some());
+            let want = m.get(4).map(|dy| (0, *dy));
+            assert!(match (spot.at, want) { (Some(a), Some(b)) => close(a, b), (a, b) => a == b }, "{m:?}: {:?}", spot.at);
+        }
     }
 
     #[test]

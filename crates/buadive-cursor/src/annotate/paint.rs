@@ -19,6 +19,10 @@ const LABEL_WIDTH: f32 = 280.;
 const LABEL_LINES: usize = 4;
 /// Space between a mark and its label.
 const GAP: f32 = 9.;
+/// Arrows shorter than this are hard to see.
+const SHORT: f32 = 64.;
+/// How far an arrow goes out to the side when its ends are close to each other.
+const BOW: f32 = 26.;
 /// Radius of a number on a corner.
 const DISC: f32 = 12.;
 
@@ -75,6 +79,16 @@ pub fn target(item: &AnnotationItem) -> Rect {
             Some(all.map_or(Rect::new(x, y, 1., 1.), |a| Rect { l: a.l.min(x), t: a.t.min(y), r: a.r.max(x), b: a.b.max(y) }))
         }).unwrap_or(Rect::new(0., 0., 1., 1.)),
     }
+}
+
+/// What has to stay in place under a mark, and whether it is where an arrow starts.
+#[cfg(target_os = "macos")]
+pub fn attached(item: &AnnotationItem) -> Vec<(bool, Rect)> {
+    let AnnotationItem::Arrow { from_area, to_area, .. } = item else { return vec![(false, target(item))] };
+    // A point says little about what it is on.
+    let whole = |a: Area| if is_point(a.into()) { Rect::from(a).grown(6.) } else { a.into() };
+    let tip = to_area.map_or_else(|| target(item), whole);
+    std::iter::once((false, tip)).chain(from_area.map(|a| (true, whole(a)))).collect()
 }
 
 fn color(item: &AnnotationItem) -> Rgb {
@@ -142,7 +156,7 @@ fn strokes(item: &AnnotationItem) -> Vec<Vec<Point>> {
         AnnotationItem::Box { .. } => vec![rounded(a, 8.)],
         AnnotationItem::Circle { .. } => vec![ellipse(a)],
         AnnotationItem::Arrow { from_x, from_y, to_x, to_y, curve, .. } =>
-            vec![bend((*from_x as f32, *from_y as f32), (*to_x as f32, *to_y as f32), curve.clamp(-0.8, 0.8))],
+            vec![bend((*from_x as f32, *from_y as f32), (*to_x as f32, *to_y as f32), curve.clamp(-1.6, 1.6))],
         AnnotationItem::Line { points, .. } => vec![points.iter().map(|&(x, y)| (x as f32, y as f32)).collect()],
         AnnotationItem::Label { .. } => vec![],
         AnnotationItem::Mark { shape, .. } => match shape {
@@ -200,13 +214,50 @@ fn curve(tail: Point, tip: Point) -> f32 {
     if tip.0 >= tail.0 { 0.16 } else { -0.16 }
 }
 
+fn is_point(a: Rect) -> bool {
+    a.r - a.l < 2. && a.b - a.t < 2.
+}
+
+/// Space between an arrow and what it points at.
+fn gap(a: Rect) -> f32 {
+    if is_point(a) { 0. } else { 5. }
+}
+
+/// Where an arrow from one area to another starts and ends, and how far it bends. It goes from edge
+/// to edge. Where that leaves too little to see, it starts further in or goes around the side.
+pub fn between(from: Area, to: Area, screen: Option<Area>) -> (Point, Point, f32) {
+    let (from, to, screen) = (Rect::from(from), Rect::from(to), screen.map(Rect::from));
+    let far = |a: Point, b: Point| (b.0 - a.0).hypot(b.1 - a.1);
+    let tail = if is_point(from) { from.center() } else { edge(from, to.center(), 5.) };
+    let tip = edge(to, tail, gap(to));
+    if is_point(from) || is_point(to) || far(tail, tip) >= SHORT { return (tail, tip, curve(tail, tip)); }
+    let ((x, y), (to_x, to_y)) = (from.center(), to.center());
+    if from.l < to.r && to.l < from.r {
+        // One is above the other.
+        let right = screen.is_none_or(|s| from.r.max(to.r) + 45. <= s.r);
+        let (tail, tip) = if right { ((from.r + 5., y), (to.r + 5., to_y)) } else { ((from.l - 5., y), (to.l - 5., to_y)) };
+        let bend = (2. * BOW / far(tail, tip).max(1.)).min(1.6);
+        return (tail, tip, if right == (to_y > y) { bend } else { -bend });
+    }
+    // The far half of a wide row is mostly blank.
+    let tip = edge(to, (x, y), gap(to));
+    let whole = far((x, y), tip);
+    if whole >= SHORT {
+        let t = (110. / whole).min(1.);
+        let tail = (tip.0 + (x - tip.0) * t, tip.1 + (y - tip.1) * t);
+        return (tail, tip, curve(tail, tip));
+    }
+    let above = screen.is_none_or(|s| from.t.min(to.t) - 45. >= s.t);
+    let (tail, tip) = if above { ((x, from.t - 5.), (to_x, to.t - 5.)) } else { ((x, from.b + 5.), (to_x, to.b + 5.)) };
+    let bend = (2. * BOW / far(tail, tip).max(1.)).min(1.6);
+    (tail, tip, if above == (to_x > x) { bend } else { -bend })
+}
+
 pub fn arrow(to: Area, from: Option<Area>, avoid: &[Area], screen: Option<Area>, color: Option<String>, label: Option<String>) -> AnnotationItem {
+    let to_area = to;
     let to = Rect::from(to);
-    let is_point = |a: Rect| a.r - a.l < 2. && a.b - a.t < 2.;
-    let gap = |a: Rect| if is_point(a) { 0. } else { 5. };
-    let tail = match from.map(Rect::from) {
-        Some(from) if is_point(from) => from.center(),
-        Some(from) => edge(from, to.center(), 5.),
+    let (tail, tip, curve) = match from {
+        Some(from) => between(from, to_area, screen),
         None => {
             // The label goes at the tail, so there has to be space for it next to the arrow.
             let font = inter(true);
@@ -231,14 +282,13 @@ pub fn arrow(to: Area, from: Option<Area>, avoid: &[Area], screen: Option<Area>,
                 }
                 if cost < best.0 { best = (cost, tail); }
             }
-            best.1
+            let tip = edge(to, best.1, gap(to));
+            (best.1, tip, curve(best.1, tip))
         }
     };
-    let tip = edge(to, tail, gap(to));
-    let curve = curve(tail, tip);
     AnnotationItem::Arrow {
         from_x: tail.0 as i32, from_y: tail.1 as i32, to_x: tip.0 as i32, to_y: tip.1 as i32,
-        color, label, curve, double: false,
+        color, label, curve, double: false, from_area: from, to_area: Some(to_area),
     }
 }
 
@@ -296,13 +346,21 @@ pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens, 
         let a = targets[of];
         let options: Vec<Point> = match item {
             AnnotationItem::Label { x, y, .. } => (0..8).map(|n| (*x as f32, *y as f32 + n as f32 * (h + 6.))).collect(),
-            AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } => {
+            AnnotationItem::Arrow { from_x, from_y, to_x, to_y, from_area, .. } => {
                 let (x, y) = (*from_x as f32, *from_y as f32);
                 let (dx, dy) = ((*to_x as f32) - x, (*to_y as f32) - y);
                 let mut around = around((x, y), (w, h)).map(|a| (a.l, a.t));
                 // Behind the tail first.
                 around.sort_by_key(|(l, t)| ((l + w / 2. - x) * dx + (t + h / 2. - y) * dy) as i64);
-                around.to_vec()
+                // What it starts at is not to be hidden, so there the label goes beside the middle, or
+                // above or below what it starts at.
+                let line = strokes(item).swap_remove(0);
+                let middle = line[line.len() / 2];
+                let beside = from_area.map(Rect::from).into_iter().flat_map(|from| {
+                    let left = middle.0 - w / 2.;
+                    self::around(middle, (w, h)).map(|a| (a.l, a.t)).into_iter().chain([(left, from.t - GAP - h), (left, from.b + GAP)])
+                });
+                beside.chain(around).collect()
             }
             _ => vec![
                 (a.l, a.t - GAP - h), (a.l, a.b + GAP), (a.r - w, a.t - GAP - h), (a.r - w, a.b + GAP),
@@ -311,6 +369,10 @@ pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens, 
                 (a.l + 10., a.t + 10.),
             ],
         };
+        let ends: Vec<Rect> = match item {
+            AnnotationItem::Arrow { from_area, to_area, .. } => [*from_area, *to_area].into_iter().flatten().map(Rect::from).collect(),
+            _ => vec![],
+        };
         let (cx, cy) = a.center();
         let screen = screens(cx as i32, cy as i32).map(|s| Rect::from(s).grown(-6.));
         let best = options.into_iter().map(|(x, y)| {
@@ -318,7 +380,7 @@ pub fn layout(items: &[&AnnotationItem], font: Option<&Font>, screens: Screens, 
             let at = Rect::new(x, y, w, h);
             let covers: f32 = targets.iter().enumerate()
                 .filter(|(i, _)| !(*i == of && matches!(item, AnnotationItem::Label { .. })))
-                .map(|(_, t)| at.shared(*t) * 4.).sum();
+                .map(|(_, t)| t).chain(&ends).map(|t| at.shared(*t) * 4.).sum();
             let labels: f32 = placed.iter().map(|p| at.grown(4.).shared(p.at) * 6.).sum();
             // A hidden arrow is worse than a few hidden words of the page.
             let lines = dots.iter().filter(|d| at.grown(2.).holds(**d)).count() as f32 * 1200.;
@@ -584,8 +646,10 @@ pub fn sample() -> Result<Pixmap> {
         let avoid = occupied(&items, screen);
         items.push(arrow((x + 205, 206, x + 310, 226), None, &avoid, screen(0, 0), Some("red".into()), click));
         items.push(arrow((x + 326, 606, x + 385, 626), Some((x + 58, 646, x + 191, 666)), &[], screen(0, 0), Some("pink".into()), None));
-        if i == 0 { continue; }
-        if let Some(AnnotationItem::Arrow { double, .. }) = items.last_mut() { *double = true; }
+        if i == 1 && let Some(AnnotationItem::Arrow { double, .. }) = items.last_mut() { *double = true; }
+        // Ends that are close to each other: two rows, and two things side by side.
+        items.push(arrow((x + 54, 682, x + 312, 706), Some((x + 54, 722, x + 312, 746)), &[], screen(0, 0), Some("orange".into()), None));
+        items.push(arrow((x + 326, 686, x + 385, 706), Some((x + 205, 686, x + 316, 706)), &[], screen(0, 0), Some("green".into()), None));
     }
     let items: Vec<&AnnotationItem> = items.iter().collect();
     #[cfg(target_os = "macos")]
@@ -650,6 +714,19 @@ mod tests {
         // Between two areas it goes from edge to edge.
         let AnnotationItem::Arrow { from_x, to_x, .. } = arrow((500, 300, 600, 330), Some((100, 300, 200, 330)), &[], None, None, None) else { panic!() };
         assert!((200..=206).contains(&from_x) && (494..=500).contains(&to_x), "{from_x} {to_x}");
+        // Things that are close to each other still get an arrow that can be seen, clear of its target.
+        let row = (400, 300, 580, 330);
+        for (from, to) in [(row, (590, 305, 690, 322)), (row, (400, 332, 580, 362)), ((400, 332, 580, 362), row),
+            ((1010, 300, 1190, 330), (1010, 332, 1190, 362)), ((400, 300, 440, 324), (450, 300, 490, 324)), ((450, 5, 490, 24), (400, 5, 440, 24))] {
+            let item = arrow(to, Some(from), &[], SCREEN(0, 0), None, Some("Goes here".into()));
+            let line = &strokes(&item)[0];
+            assert!(length(line) >= 60., "{from:?} {to:?}: {}", length(line));
+            assert!(line.iter().all(|p| (0f32..1200.).contains(&p.0) && (0f32..760.).contains(&p.1)), "{line:?}");
+            let on = line.iter().filter(|p| Rect::from(to).holds(**p)).count();
+            assert_eq!(on, 0, "{from:?} {to:?}: {line:?}");
+            let at = layout(&[&item], inter(true), SCREEN, &|_, _| 0.)[0].at;
+            assert!(at.shared(from.into()) + at.shared(to.into()) < 1., "{from:?} {to:?}: {at:?}");
+        }
         // A point is hit exactly.
         let AnnotationItem::Arrow { to_x, to_y, .. } = arrow((400, 90, 400, 90), Some((10, 10, 10, 10)), &[], None, None, None) else { panic!() };
         assert_eq!((to_x, to_y), (400, 90));

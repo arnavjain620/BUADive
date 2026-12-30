@@ -204,7 +204,7 @@ fn read_one(obj: &Value, reader: &Reader, color: Option<&str>, label: Option<&st
             let mut item = arrow_to(to.area, from.map(|f| f.area), placed, color, label);
             if let AnnotationItem::Arrow { double, curve, .. } = &mut item {
                 *double = ["double", "both"].iter().any(|k| obj.get(*k).and_then(Value::as_bool) == Some(true));
-                if let Some(bend) = number(obj, &["curve"]) { *curve = bend as f32; }
+                if let Some(bend) = number(obj, &["curve"]) { *curve = bend.clamp(-0.8, 0.8) as f32; }
             }
             return one(item, to.from);
         }

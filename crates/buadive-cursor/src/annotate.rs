@@ -57,6 +57,11 @@ pub enum AnnotationItem {
         /// Has a head at both ends.
         #[serde(default)]
         double: bool,
+        /// What it starts at and what it points at, if that is known.
+        #[serde(default)]
+        from_area: Option<Area>,
+        #[serde(default)]
+        to_area: Option<Area>,
     },
     #[serde(alias = "polyline", alias = "stroke", alias = "freehand")]
     Line {
@@ -190,6 +195,8 @@ struct Mark {
     born: Instant,
     /// How far the content under it has moved. `None` while that content is out of sight.
     moved: Option<(i32, i32)>,
+    /// The same for what an arrow starts at.
+    tail: Option<(i32, i32)>,
 }
 
 impl Mark {
@@ -228,7 +235,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                     marks.clear();
                 }
                 #[cfg(target_os = "macos")]
-                follow.start(&mut items, &rough, append);
+                follow.start(&mut items, &rough, marks.len());
                 // Many marks at once, such as numbers on every control, are drawn together.
                 let pause = PAUSE.min(1.2 / items.len() as f32);
                 let now = Instant::now();
@@ -236,6 +243,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                     item,
                     born: now + Duration::from_secs_f32(pause * i as f32),
                     moved: Some((0, 0)),
+                    tail: Some((0, 0)),
                 }));
                 expires_at = (duration_ms > 0).then(|| now + Duration::from_millis(duration_ms.clamp(500, 120_000)));
                 dirty = true;
@@ -284,7 +292,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             continue;
         }
         let shown: Vec<(AnnotationItem, f32, (i32, i32))> = marks.iter()
-            .filter_map(|m| Some((shifted(&m.item, m.moved?), m.drawn(), m.moved?))).collect();
+            .filter_map(|m| Some((shifted(&m.item, m.moved?, m.tail?), m.drawn(), m.moved?))).collect();
         let items: Vec<&AnnotationItem> = shown.iter().map(|(item, ..)| item).collect();
         #[cfg(target_os = "macos")]
         let busy = |i: usize, a: paint::Rect| follow.busy(shown[i].2, a);
@@ -311,15 +319,23 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
     Ok(())
 }
 
-/// The mark moved along with its content.
-fn shifted(item: &AnnotationItem, (dx, dy): (i32, i32)) -> AnnotationItem {
+/// The mark moved along with its content. An arrow is aimed again if its ends moved apart.
+fn shifted(item: &AnnotationItem, (dx, dy): (i32, i32), tail: (i32, i32)) -> AnnotationItem {
     let mut item = item.clone();
     match &mut item {
         AnnotationItem::Box { x, y, .. } | AnnotationItem::Label { x, y, .. } | AnnotationItem::Mark { x, y, .. } =>
             (*x, *y) = (*x + dx, *y + dy),
         AnnotationItem::Circle { cx, cy, .. } => (*cx, *cy) = (*cx + dx, *cy + dy),
-        AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } =>
-            (*from_x, *from_y, *to_x, *to_y) = (*from_x + dx, *from_y + dy, *to_x + dx, *to_y + dy),
+        AnnotationItem::Arrow { from_x, from_y, to_x, to_y, curve, from_area, to_area, .. } => {
+            let by = |a: Area, (dx, dy): (i32, i32)| (a.0 + dx, a.1 + dy, a.2 + dx, a.3 + dy);
+            (*from_area, *to_area) = (from_area.map(|a| by(a, tail)), to_area.map(|a| by(a, (dx, dy))));
+            (*from_x, *from_y, *to_x, *to_y) = (*from_x + dx, *from_y + dy, *to_x + dx, *to_y + dy);
+            if let (Some(from), Some(to), true) = (*from_area, *to_area, tail != (dx, dy)) {
+                let (start, tip, bend) = paint::between(from, to, monitor_at(to.0, to.1));
+                (*from_x, *from_y, *to_x, *to_y) = (start.0 as i32, start.1 as i32, tip.0 as i32, tip.1 as i32);
+                *curve = bend;
+            }
+        }
         AnnotationItem::Line { points, .. } => for p in points { *p = (p.0 + dx, p.1 + dy); },
     }
     item
