@@ -195,7 +195,8 @@ mod tests {
             "npm install -g --prefix /usr/local @anthropic-ai/claude-code@latest");
         assert_eq!(command(Claude, "/Users/x/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"),
             "bun install -g @anthropic-ai/claude-code@latest");
-        assert_eq!(command(Claude, "/opt/homebrew/bin/claude"), "brew update && brew upgrade --cask claude-code");
+        // Not the real name: on a Mac that has Claude Code there, the link says which cask it is.
+        assert_eq!(command(Claude, "/opt/homebrew/bin/claude-missing"), "brew update && brew upgrade --cask claude-code");
         assert_eq!(command(Claude, "/opt/homebrew/Caskroom/claude-code@latest/2.1.40/claude"),
             "brew update && brew upgrade --cask claude-code@latest");
         assert_eq!(command(Claude, "/Users/x/.local/bin/claude"), "/Users/x/.local/bin/claude update");
