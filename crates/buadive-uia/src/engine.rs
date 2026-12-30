@@ -29,7 +29,19 @@ pub struct UiaActionResult {
     pub center: Option<(i32, i32)>,
 }
 
+/// See `UiaEngine::read_field`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldText {
+    pub text: String,
+    /// Some of the text is selected, so typing replaces it.
+    pub selected: bool,
+}
+
 enum UiaCommand {
+    ReadField {
+        element_id: String,
+        reply: oneshot::Sender<Result<Option<FieldText>>>,
+    },
     ReadTextRows {
         element_id: String,
         reply: oneshot::Sender<Result<Vec<String>>>,
@@ -178,6 +190,13 @@ impl UiaEngine {
                         }
                         UiaCommand::Invoke { element_id, reply } => {
                             let _ = reply.send(backend.invoke(&element_id));
+                        }
+                        UiaCommand::ReadField { element_id, reply } => {
+                            #[cfg(target_os = "macos")]
+                            let field = backend.read_field(&element_id);
+                            #[cfg(not(target_os = "macos"))]
+                            let field = { let _ = element_id; Ok(None) };
+                            let _ = reply.send(field);
                         }
                         UiaCommand::SetValue { element_id, value, reply } => {
                             let _ = reply.send(backend.set_value(&element_id, &value));
@@ -385,6 +404,15 @@ impl UiaEngine {
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "invoke", Duration::from_millis(2500)).await
+    }
+
+    /// The text a field holds right now. `None` when it does not say, and on other systems.
+    pub async fn read_field(&self, element_id: &str) -> Result<Option<FieldText>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ReadField { element_id: element_id.to_string(), reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "read_field", Duration::from_millis(900)).await
     }
 
     pub async fn set_value(&self, element_id: &str, value: &str) -> Result<UiaActionResult> {

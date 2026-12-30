@@ -256,7 +256,12 @@ impl AppCatalog {
         } else {
             max_results.clamp(1, 80)
         };
-        collect_files(&root, 0, max_depth, q.as_deref(), scan_cap, &mut entries);
+        // A search through a big home folder must not hold up the task.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        collect_files(&root, 0, max_depth, q.as_deref(), scan_cap, until, &mut entries);
+        if entries.is_empty() && std::time::Instant::now() >= until {
+            return Err(anyhow!("No match in {} after 4 seconds. Search in a smaller folder.", root.display()));
+        }
         if sort_newest {
             entries.sort_by(|a, b| {
                 b.modified_secs
@@ -307,6 +312,7 @@ fn collect_files(
     max_depth: usize,
     query: Option<&str>,
     limit: usize,
+    until: std::time::Instant,
     out: &mut Vec<FileEntry>,
 ) {
     if depth >= max_depth || out.len() >= limit {
@@ -316,7 +322,7 @@ fn collect_files(
         return;
     };
     for entry in rd.flatten() {
-        if out.len() >= limit {
+        if out.len() >= limit || std::time::Instant::now() >= until {
             break;
         }
         let path = entry.path();
@@ -348,7 +354,7 @@ fn collect_files(
             });
         }
         if is_dir && depth + 1 < max_depth {
-            collect_files(&path, depth + 1, max_depth, query, limit, out);
+            collect_files(&path, depth + 1, max_depth, query, limit, until, out);
         }
     }
 }

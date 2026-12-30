@@ -2022,7 +2022,7 @@ impl AgentHarness {
                                 else { VerificationState::Executed };
                             // Opening, switching and highlighting are visible.
                             final_quiet = true;
-                            final_summary = std::mem::take(&mut last_action_report);
+                            final_summary = crate::local::plain_result(tool, &args, &action.summary, std::mem::take(&mut last_action_report));
                             if !pending.is_empty() {
                                 transition = Some(Change::Finished);
                                 continue;

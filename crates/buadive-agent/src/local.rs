@@ -647,6 +647,25 @@ fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
     }
 }
 
+/// What a step that ran without a model tells the user: "Opened Wi-Fi", not its technical result.
+pub fn plain_result(tool: &str, args: &Value, summary: &str, output: String) -> String {
+    if let Some(id) = args["url"].as_str().and_then(|url| url.strip_prefix("x-apple.systempreferences:")) {
+        let page = ["Bluetooth", "Wi-Fi", "Display", "Sound", "Notification", "Battery", "Keyboard"]
+            .iter()
+            .find(|page| settings_page(&format!("{} settings", page.to_lowercase())) == Some(id));
+        return page.map_or("Opened System Settings".into(), |page| format!("Opened {page} settings"));
+    }
+    if !matches!(tool, "click" | "open_url" | "open_app" | "toggle") {
+        return output;
+    }
+    for (now, then) in [("Clicking ", "Clicked "), ("Opening ", "Opened "), ("Toggling ", "Switched ")] {
+        if let Some(rest) = summary.strip_prefix(now) {
+            return format!("{then}{rest}");
+        }
+    }
+    output
+}
+
 /// The level in "set the volume to 30 percent".
 fn volume_level(cmd: &str) -> Option<u8> {
     if !cfg!(target_os = "macos") {
@@ -1617,6 +1636,9 @@ mod tests {
             let set = early_launch(&final_ev(said), None).unwrap();
             assert_eq!((set.tool, &set.args["level"]), ("set_volume", &json!(level)), "{said}");
         }
+        assert_eq!(plain_result("click", &json!({}), "Clicking \"Next\"", "Invoked e4 via AXPress".into()), "Clicked \"Next\"");
+        assert_eq!(plain_result("open_url", &json!({"url": "x-apple.systempreferences:com.apple.wifi-settings-extension"}), "Opening x-apple", String::new()), "Opened Wi-Fi settings");
+        assert_eq!(plain_result("hotkey", &json!({}), "Pressing cmd+c", "Sent".into()), "Sent");
         assert!(volume_level("set the volume to 300").is_none() && volume_level("open chapter 30").is_none());
 
         // Playback mini-actions work across Spotify/YouTube/general media players

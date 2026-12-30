@@ -247,6 +247,9 @@ pub struct UiSnapshot {
     pub open_windows: Vec<WindowInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub browser_tabs: Vec<BrowserTab>,
+    /// The folder a Finder window shows, or the file a document window has open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub nodes: Vec<UiNode>,
     pub captured_ms: u64,
     pub is_sparse: bool,
@@ -274,6 +277,9 @@ impl UiSnapshot {
             r.right,
             r.bottom
         ));
+        if let Some(path) = &self.path {
+            out.push_str(&format!("PATH: \"{path}\"\n"));
+        }
 
         if !self.open_windows.is_empty() {
             let titles: Vec<String> = self
@@ -308,8 +314,9 @@ impl UiSnapshot {
             let tab_labels: Vec<String> = self
                 .browser_tabs
                 .iter()
-                .take(12)
-                .map(|t| {
+                .enumerate()
+                .filter(|(i, t)| *i < 12 || t.is_selected)
+                .map(|(_, t)| {
                     if t.is_selected {
                         format!("\"*ACTIVE* {}\"", truncate_str(&t.title, 34))
                     } else {
@@ -317,7 +324,9 @@ impl UiSnapshot {
                     }
                 })
                 .collect();
-            out.push_str(&format!("TABS: [{}]\n", tab_labels.join(", ")));
+            let more = self.browser_tabs.len() - tab_labels.len();
+            let more = if more > 0 { format!(" + {more} more") } else { String::new() };
+            out.push_str(&format!("TABS: [{}]{more}\n", tab_labels.join(", ")));
         }
 
         let interactive_count = self.nodes.iter().filter(|n| n.is_interactive()).count();
@@ -423,6 +432,9 @@ impl UiSnapshot {
                 truncate_str(&self.window.title, 60),
                 self.window.process_name
             ));
+        }
+        if self.path != prev.path && let Some(path) = &self.path {
+            lines.push(format!("~ path: \"{path}\""));
         }
 
         let prev_map: HashMap<String, &UiNode> =

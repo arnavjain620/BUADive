@@ -105,7 +105,7 @@ pub struct ToolExecutor {
     /// The window our last action went to, and when.
     pub(crate) acted: Arc<parking_lot::Mutex<Option<(isize, Instant)>>>,
     /// The browser tab our last `open_url` left in front.
-    pub(crate) own_tab: Arc<parking_lot::Mutex<Option<(crate::mac_controls::OwnTab, Instant)>>>,
+    pub(crate) own_tab: Arc<parking_lot::Mutex<Option<(crate::mac_controls::OwnTab, String, Instant)>>>,
 }
 
 /// Linux only moves the overlay for an action with an actual screen target.
@@ -562,9 +562,9 @@ impl ToolExecutor {
                 } else {
                     None
                 };
+                let asked = |key: &str| args.get(key).and_then(|v| v.as_bool()) == Some(true);
                 let same_tab = reused_tab.is_none() && !incognito
-                    && args.get("same_tab").and_then(|v| v.as_bool()) == Some(true)
-                    && self.load_in_own_tab(url).await?;
+                    && self.load_in_own_tab(url, asked("same_tab"), asked("new_tab")).await?;
 
                 if same_tab {
                     summary = format!("Opening {}", short_label(url, 26));
@@ -1384,13 +1384,17 @@ impl ToolExecutor {
                     #[cfg(target_os = "linux")]
                     check_cancel()?;
                     if clear && !value_set {
-                        send_hotkey(SELECT_ALL)?;
+                        self.select_old_text(matched_node.map(|n| n.id.as_str())).await?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
                     if !value_set && !text.is_empty() {
                         #[cfg(target_os = "linux")]
                         check_cancel()?;
                         type_unicode_text(text)?;
+                        let fresh = |n: &&buadive_uia::UiNode| clear || n.value.as_deref().is_none_or(|v| v.trim().is_empty());
+                        if cfg!(target_os = "macos") && let Some(field) = matched_node.filter(fresh) {
+                            self.check_typed(&field.id, text).await?;
+                        }
                     }
                     if press_enter {
                         #[cfg(target_os = "linux")]
@@ -1457,6 +1461,9 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("select target not found"))?;
                 let option = crate::mac_controls::wanted_option(node, args);
+                if option.is_none() && let Some(wanted) = crate::mac_controls::suggested_only(node, args) {
+                    return Err(anyhow!("\"{}\" is a text field that suggests options. Use type_text with part of \"{wanted}\", then click the matching suggestion. If no suggestion matches, that option does not exist here: clear the field and say so, and don't report it as set.", node.name));
+                }
                 summary = format!("Selecting \"{}\"", short_label(option.unwrap_or(&node.name), 20));
                 cue((!cfg!(target_os = "linux") || !node.rect.is_empty()).then(|| node.center()), &summary, true)?;
                 let activation = match option {
@@ -3001,7 +3008,7 @@ impl ToolExecutor {
         // Read-only / capture / memory tools complete directly; mutating desktop actions require
         // observed DOM change, CV change, watch trigger, or verified pattern readback when observed.
         if tool == "open_url" && (observe_after || new_snapshot.is_some()) {
-            self.note_own_tab(new_snapshot.as_ref());
+            self.note_own_tab(new_snapshot.as_ref(), args["url"].as_str().unwrap_or("").trim());
         }
         if window != 0 {
             *self.acted.lock() = Some((window, Instant::now()));
@@ -3438,7 +3445,7 @@ fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
 }
 
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
-const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
+pub(crate) const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
 
 fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
     windows.into_iter().filter(|w| {

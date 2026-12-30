@@ -12,7 +12,7 @@ use crate::types::{
 use anyhow::{anyhow, bail, Result};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURLPathStyle, CFURL,
 };
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use std::collections::{HashMap, HashSet};
@@ -516,6 +516,53 @@ fn children(el: &AXUIElement, role: &str) -> Vec<Element> {
     if visible.is_empty() { ax::elements_capped(el, "AXChildren", 400) } else { visible }
 }
 
+/// The folder a Finder window shows, or the file that a document window has open.
+fn shown_path(window: &AXUIElement, app: &str, title: &str) -> Option<String> {
+    let path = |el: &AXUIElement, name: &str| {
+        let value = ax::get(el, name)?;
+        let from_text;
+        let url = match value.downcast_ref::<CFURL>() {
+            Some(url) => url,
+            None => {
+                from_text = CFURL::from_string(None, &*value.downcast_ref::<CFString>()?, None)?;
+                &*from_text
+            }
+        };
+        // Quick Look and web pages have addresses of their own.
+        if url.scheme()?.to_string() != "file" { return None; }
+        Some(url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle)?.to_string())
+    };
+    if app != "Finder" {
+        return path(window, "AXDocument");
+    }
+    // Finder does not name its folder, but every listed file knows where it is.
+    let mut found = Vec::new();
+    let mut level = vec![objc2_core_foundation::Type::retain(window)];
+    let deadline = Instant::now() + Duration::from_millis(150);
+    for _ in 0..10 {
+        let mut next = Vec::new();
+        for el in &level {
+            if Instant::now() > deadline || found.len() >= 6 { break; }
+            if let Some(file) = path(el, "AXURL") {
+                found.push(file);
+            } else if next.len() < 60 {
+                let role = ax::text(el, "AXRole").unwrap_or_default();
+                next.extend(children(el, &role).into_iter().take(12));
+            }
+        }
+        level = next;
+    }
+    folder_of(&found, title)
+}
+
+/// The folder these files are in. An expanded subfolder lists its own files too, so the folder
+/// with the window's title wins, and then the outermost one.
+fn folder_of(files: &[String], title: &str) -> Option<String> {
+    let mut folders: Vec<&std::path::Path> = files.iter().filter_map(|f| std::path::Path::new(f).parent()).collect();
+    folders.sort_by_key(|f| (f.file_name().is_none_or(|n| n.to_string_lossy() != title), f.components().count()));
+    Some(folders.first()?.to_string_lossy().into_owned())
+}
+
 impl Backend {
     pub fn new() -> Result<Self> {
         let names = ATTRIBUTES.map(CFString::from_static_str);
@@ -601,7 +648,17 @@ impl Backend {
             }
             _ => Vec::new(),
         };
-        Ok(done(win.info(true), tabs, nodes))
+        let path = element.as_deref().and_then(|el| shown_path(el, &win.owner, &win.title));
+        Ok(UiSnapshot { path, ..done(win.info(true), tabs, nodes) })
+    }
+
+    pub fn read_field(&self, id: &str) -> Result<Option<super::FieldText>> {
+        let (el, _) = self.cached(id)?;
+        let text = |name| ax::get(el, name).and_then(|v| Some(v.downcast_ref::<CFString>()?.to_string()));
+        Ok(text("AXValue").map(|value| super::FieldText {
+            text: value,
+            selected: text("AXSelectedText").is_some_and(|t| !t.is_empty()),
+        }))
     }
 
     pub fn query_focused(&mut self) -> Result<Option<UiNode>> {
@@ -843,11 +900,9 @@ impl Backend {
             });
         };
         let live_role = short_role(&raw.role, &raw.subrole);
-        let live_name = if raw.title.is_empty() {
-            raw.description.trim()
-        } else {
-            raw.title.trim()
-        };
+        // Named the way the snapshot names it: plain text has no title of its own.
+        let live_name = describe(el, &raw, 0).0.name;
+        let live_name = live_name.trim();
         let live_rect = raw.rect.unwrap_or_default();
         let is_protected = raw.subrole == "AXSecureTextField"
             || (live_role == "edit" && live_name.to_ascii_lowercase().contains("password"));
@@ -917,7 +972,10 @@ fn browser_tabs(window: &AXUIElement, hwnd: isize, process_name: &str) -> Vec<(B
         for child in ax::elements_capped(el, "AXChildren", 80) {
             let role = ax::text(&child, "AXRole").unwrap_or_default();
             if ax::text(&child, "AXSubrole").as_deref() == Some("AXTabButton") {
-                out.push(child);
+                // Chrome can report one tab many times.
+                if !out.contains(&child) {
+                    out.push(child);
+                }
             } else if matches!(
                 role.as_str(),
                 "AXGroup" | "AXTabGroup" | "AXToolbar" | "AXSplitGroup" | "AXScrollArea" | "AXList" | "AXOutline"
@@ -948,6 +1006,14 @@ fn browser_tabs(window: &AXUIElement, hwnd: isize, process_name: &str) -> Vec<(B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finder_window_names_its_own_folder() {
+        let files = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        assert_eq!(folder_of(&files(&["/a/School/x.txt", "/a/School/Old/y.txt"]), "School").as_deref(), Some("/a/School"));
+        assert_eq!(folder_of(&files(&["/a/School/Old/y.txt", "/a/School/x.txt"]), "Search").as_deref(), Some("/a/School"));
+        assert_eq!(folder_of(&[], "Empty"), None);
+    }
 
     #[test]
     fn slider_text_reads_percent_and_plain_numbers() {

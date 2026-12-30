@@ -1,7 +1,7 @@
 //! Mac controls that need more than one accessibility call: pop-up lists report success without
 //! keeping the choice, an app can open a new window between two steps, and the sound volume has
 //! no control on screen. The decisions are plain functions, so they are tested on every system.
-use crate::executor::ToolExecutor;
+use crate::executor::{ToolExecutor, SELECT_ALL};
 use anyhow::{anyhow, bail, Result};
 use buadive_cursor::{foreground_window_rect, mouse_click, send_hotkey, type_unicode_text};
 use buadive_uia::{BrowserTab, UiAction, UiLayer, UiNode, UiSnapshot, WindowInfo};
@@ -49,6 +49,12 @@ pub(crate) fn front_tab(window: isize, tabs: &[BrowserTab]) -> Option<OwnTab> {
     Some(OwnTab { window, place, count: tabs.len() })
 }
 
+/// `www.youtube.com` in `https://www.youtube.com/results`. Empty for anything but a web page.
+fn site(url: &str) -> &str {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
+    rest.split(['/', '?', '#']).next().unwrap_or("").trim_start_matches("www.")
+}
+
 fn plain(label: &str) -> String {
     label.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['…', '.']).to_lowercase()
 }
@@ -71,6 +77,17 @@ fn pick<'a>(labels: &[&'a str], wanted: &str) -> Option<&'a str> {
     only(&|l| l.starts_with(&wanted)).or_else(|| only(&|l| l.contains(&wanted)))
 }
 
+fn same_text(shown: &str, typed: &str) -> bool {
+    shown.split_whitespace().eq(typed.split_whitespace())
+}
+
+/// The field holds the end of the typed text only. A field that formats or shortens its text
+/// differs in other ways.
+fn lost_start(shown: &str, typed: &str) -> bool {
+    let (shown, typed) = (shown.trim(), typed.trim());
+    !shown.is_empty() && shown.len() < typed.len() && typed.ends_with(shown)
+}
+
 fn is_popup(node: &UiNode) -> bool {
     // A combo that takes text is a field with suggestions.
     node.role == "combo" && !node.actions.contains(&UiAction::Value)
@@ -89,6 +106,14 @@ pub(crate) fn wanted_option<'a>(node: &UiNode, args: &'a Value) -> Option<&'a st
     arg("option").or_else(|| arg("value")).or_else(|| arg("text"))
         // Models also put the option in `name`, next to the list's id.
         .or_else(|| arg("name").filter(|n| args.get("id").is_some() && plain(n) != plain(&node.name)))
+}
+
+/// The option asked of a text field that only suggests options. Text left in it counts for nothing.
+pub(crate) fn suggested_only<'a>(node: &UiNode, args: &'a Value) -> Option<&'a str> {
+    if !cfg!(target_os = "macos") || node.role != "combo" || is_popup(node) {
+        return None;
+    }
+    ["option", "value", "text"].iter().find_map(|key| args.get(key)?.as_str())
 }
 
 /// The open pop-up list that a clicked menu entry belongs to.
@@ -112,21 +137,18 @@ fn again<'a>(snap: &'a UiSnapshot, list: &UiNode) -> Option<&'a UiNode> {
 
 /// AppleScript for a `set_volume` call. Muting and the level are separate, so changing one leaves
 /// the other alone.
-fn volume_script(args: &Value, now: i64) -> Result<String> {
+fn volume_script(args: &Value, now: i64, muted_now: bool) -> Result<String> {
     let number = |key: &str| args.get(key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|n| n.round() as i64)));
+    // Setting the level turns the sound back on, so say what it should be each time.
     let level = number("level").or_else(|| number("change").map(|by| now.saturating_add(by)));
-    let muted = args.get("muted").and_then(Value::as_bool);
-    let mut lines = Vec::new();
-    if let Some(level) = level {
-        lines.push(format!("set volume output volume {}", level.clamp(0, 100)));
-    }
-    if let Some(muted) = muted {
-        lines.push(format!("set volume output muted {muted}"));
-    }
-    if lines.is_empty() {
+    let muted = args.get("muted").and_then(Value::as_bool).or(level.map(|_| muted_now));
+    let Some(muted) = muted else {
         bail!("set_volume needs level (0 to 100), change or muted");
-    }
-    Ok(lines.join("\n"))
+    };
+    Ok(match level {
+        Some(level) => format!("set volume output volume {} output muted {muted}", level.clamp(0, 100)),
+        None => format!("set volume output muted {muted}"),
+    })
 }
 
 async fn script(text: String) -> Result<String> {
@@ -152,10 +174,10 @@ pub(crate) async fn set_volume(args: &Value) -> Result<String> {
     if !cfg!(target_os = "macos") {
         bail!("set_volume works on a Mac only");
     }
-    let (Some(now), _) = volume().await? else {
+    let (Some(now), muted_now) = volume().await? else {
         bail!("This sound output has no volume that the Mac can change");
     };
-    script(volume_script(args, now)?).await?;
+    script(volume_script(args, now, muted_now)?).await?;
     let (level, muted) = volume().await?;
     Ok(format!("The volume is {}%{}", level.unwrap_or_default(), if muted { " and the sound is muted" } else { "" }))
 }
@@ -197,34 +219,102 @@ impl ToolExecutor {
     /// After a shortcut like cmd+n, waits until the new window or panel is there, so the next
     /// keys do not land in the old one.
     pub(crate) async fn wait_for_new_window(&self, before: Option<isize>, windows: usize) {
-        let until = Instant::now() + Duration::from_millis(600);
+        let mut until = Instant::now() + Duration::from_millis(700);
+        let mut appeared = false;
         while Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            if foreground_window_rect().map(|w| w.0) != before || self.window_count().await != windows {
-                // The panel is visible a moment before its field takes keys.
+            if foreground_window_rect().is_some_and(|w| Some(w.0) != before) {
+                // The window is visible a moment before its text takes keys.
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 return;
+            }
+            if !appeared && self.window_count().await > windows {
+                // It exists but the old one still has the keyboard. Keep waiting for it.
+                appeared = true;
+                until = Instant::now() + Duration::from_millis(900);
             }
         }
     }
 
-    /// Remembers the tab that `open_url` left in front.
-    pub(crate) fn note_own_tab(&self, snap: Option<&UiSnapshot>) {
-        let tab = snap.and_then(|s| front_tab(s.window.hwnd, &s.browser_tabs));
-        *self.own_tab.lock() = tab.map(|t| (t, Instant::now()));
+    /// Selects what a field holds, so that typing replaces it. A browser selects a moment after
+    /// the keys, and would then select, and lose, the first letters typed after them.
+    pub(crate) async fn select_old_text(&self, id: Option<&str>) -> Result<()> {
+        let field = match id {
+            Some(id) if cfg!(target_os = "macos") => self.uia.read_field(id).await.ok().flatten(),
+            _ => None,
+        };
+        if field.as_ref().is_some_and(|f| f.text.trim().is_empty()) {
+            return Ok(());
+        }
+        send_hotkey(SELECT_ALL)?;
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let Some(id) = id.filter(|_| field.is_some()) else {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            return Ok(());
+        };
+        let until = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if self.uia.read_field(id).await.ok().flatten().is_none_or(|f| f.selected) {
+                break;
+            }
+        }
+        Ok(())
     }
 
-    /// Loads `url` in the tab we opened before, if that tab is still the one in front.
-    pub(crate) async fn load_in_own_tab(&self, url: &str) -> Result<bool> {
-        if !cfg!(target_os = "macos") || !(url.starts_with("https://") || url.starts_with("http://")) {
+    /// Reads a field after typing into it, and types again if the start got lost.
+    pub(crate) async fn check_typed(&self, id: &str, text: &str) -> Result<()> {
+        for again in [false, true] {
+            let mut shown = String::new();
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let Ok(Some(field)) = self.uia.read_field(id).await else { return Ok(()) };
+                let settled = field.text == shown;
+                shown = field.text;
+                if same_text(&shown, text) || (settled && !shown.trim().is_empty() && !lost_start(&shown, text)) {
+                    return Ok(());
+                }
+            }
+            if !lost_start(&shown, text) {
+                return Ok(());
+            }
+            if again {
+                bail!("The field shows \"{}\", so the start of the text is missing. Clear it and type again.", shown.trim());
+            }
+            self.select_old_text(Some(id)).await?;
+            type_unicode_text(text)?;
+        }
+        Ok(())
+    }
+
+    /// Remembers the tab that `open_url` left in front, and its site.
+    pub(crate) fn note_own_tab(&self, snap: Option<&UiSnapshot>, url: &str) {
+        let tab = snap.and_then(|s| front_tab(s.window.hwnd, &s.browser_tabs));
+        *self.own_tab.lock() = tab.map(|t| (t, site(url).to_string(), Instant::now()));
+    }
+
+    /// Loads `url` in the tab in front instead of a new one. That tab must be blank, or one we
+    /// opened before: when `same_tab` asks for it, or a moment ago for the same site.
+    pub(crate) async fn load_in_own_tab(&self, url: &str, same_tab: bool, new_tab: bool) -> Result<bool> {
+        if !cfg!(target_os = "macos") || site(url).is_empty() {
             return Ok(false);
         }
-        let Some((own, at)) = self.own_tab.lock().clone() else { return Ok(false) };
-        if at.elapsed() > TAB_AGE || foreground_window_rect().map(|w| w.0) != Some(own.window) {
+        let Some(window) = foreground_window_rect().map(|w| w.0) else { return Ok(false) };
+        let own = self.own_tab.lock().clone().filter(|(tab, host, at)| {
+            tab.window == window && match same_tab {
+                true => at.elapsed() < TAB_AGE,
+                false => !new_tab && host == site(url) && at.elapsed() < Duration::from_secs(20),
+            }
+        });
+        let front = self.uia.foreground_window_info().await?;
+        if !buadive_uia::is_browser_process(&front.process_name) {
             return Ok(false);
         }
-        let tabs = self.uia.list_browser_tabs(own.window).await.unwrap_or_default();
-        if front_tab(own.window, &tabs) != Some(own) {
+        let tabs = self.uia.list_browser_tabs(window).await.unwrap_or_default();
+        let blank = tabs.iter().any(|t| t.is_selected && matches!(t.title.as_str(), "New Tab" | "Start Page"));
+        if !blank && (own.is_none() || front_tab(window, &tabs) != own.map(|(tab, ..)| tab)) {
             return Ok(false);
         }
         send_hotkey("cmd+l")?;
@@ -287,6 +377,9 @@ impl ToolExecutor {
             let Some(now) = again(&look, list) else { continue };
             shows = now.value.clone();
             if shows.as_deref().is_some_and(|v| pick(&[v], &wanted).is_some()) {
+                // Keys and clicks sent while the list is still closing are lost.
+                if !entries(&look).is_empty() && Instant::now() < until { continue; }
+                tokio::time::sleep(Duration::from_millis(80)).await;
                 return Ok(format!("{title} now shows \"{}\"", shows.unwrap_or_default()));
             }
         }
@@ -345,6 +438,19 @@ mod tests {
         assert_ne!(front_tab(5, &tabs(3, 5)), Some(own.clone()), "the user opened a tab");
         assert_ne!(front_tab(6, &tabs(3, 4)), Some(own), "another window");
         assert_eq!(front_tab(5, &tabs(9, 4)), None);
+        assert_eq!(site("https://www.youtube.com/results?q=a"), site("https://youtube.com"));
+        assert_ne!(site("https://apple.com/mac"), site("https://support.apple.com"));
+        assert_eq!(site("x-apple.systempreferences:com.apple.wifi"), "");
+    }
+
+    #[test]
+    fn only_a_missing_start_is_typed_again() {
+        assert!(lost_start("Diaz", "Omar Diaz"));
+        assert!(lost_start("he food was great", "the food was great"));
+        for (shown, typed) in [("Omar Diaz", "Omar Diaz"), ("", "Omar"), ("555-123-4567", "5551234567"), ("Omar", "Omar Diaz"), ("Dear Omar", "Omar")] {
+            assert!(!lost_start(shown, typed), "{shown} / {typed}");
+        }
+        assert!(same_text("a\u{a0}b\n", "a b"));
     }
 
     #[test]
@@ -375,6 +481,8 @@ mod tests {
         let mut field = list.clone();
         field.actions.push(UiAction::Value);
         assert_eq!(wanted_option(&field, &json!({"id": "e1", "text": "4"})), None, "a field with suggestions takes text");
+        assert_eq!(suggested_only(&field, &json!({"id": "e1", "option": "4"})), Some("4"));
+        assert_eq!(suggested_only(&list, &json!({"id": "e1", "option": "4"})), None);
     }
 
     #[test]
@@ -391,12 +499,13 @@ mod tests {
 
     #[test]
     fn volume_and_mute_change_separately() {
-        assert_eq!(volume_script(&json!({"level": 30}), 80).unwrap(), "set volume output volume 30");
-        assert_eq!(volume_script(&json!({"change": -20}), 80).unwrap(), "set volume output volume 60");
-        assert_eq!(volume_script(&json!({"change": 50}), 80).unwrap(), "set volume output volume 100");
-        assert_eq!(volume_script(&json!({"muted": true}), 80).unwrap(), "set volume output muted true");
-        assert_eq!(volume_script(&json!({"level": 10, "muted": false}), 80).unwrap(), "set volume output volume 10\nset volume output muted false");
-        assert!(volume_script(&json!({}), 80).is_err());
+        let script = |args, muted| volume_script(&args, 80, muted).unwrap();
+        assert_eq!(script(json!({"level": 30}), true), "set volume output volume 30 output muted true");
+        assert_eq!(script(json!({"change": -20}), false), "set volume output volume 60 output muted false");
+        assert_eq!(script(json!({"change": 50}), false), "set volume output volume 100 output muted false");
+        assert_eq!(script(json!({"muted": true}), false), "set volume output muted true");
+        assert_eq!(script(json!({"level": 10, "muted": false}), true), "set volume output volume 10 output muted false");
+        assert!(volume_script(&json!({}), 80, false).is_err());
     }
 
     #[tokio::test]
