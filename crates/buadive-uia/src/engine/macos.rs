@@ -769,6 +769,9 @@ impl Backend {
 
     pub fn set_value(&self, id: &str, value: &str) -> Result<UiaActionResult> {
         let (el, center) = self.cached(id)?;
+        if ax::text(el, "AXRole").as_deref() == Some("AXSlider") {
+            return Ok(set_slider(el, id, value, center));
+        }
         ax::set_flag(el, "AXFocused", true);
         // Some fields accept the call and ignore it, so read the value back.
         let set = ax::set(el, "AXValue", &CFString::from_str(value))
@@ -870,6 +873,36 @@ fn done(used_pattern: bool, message: String, center: (i32, i32)) -> UiaActionRes
     UiaActionResult { used_pattern, message, center: Some(center) }
 }
 
+/// The value for a slider that runs from `min` to `max`: "30%" of the way, or a plain value.
+/// A plain 30 on a slider that ends at 1 also means percent.
+fn slider_value(text: &str, min: f64, max: f64) -> Option<f64> {
+    let text = text.trim();
+    let (number, percent) = match text.strip_suffix('%') {
+        Some(number) => (number.trim(), true),
+        None => (text, false),
+    };
+    let number: f64 = number.parse().ok().filter(|n: &f64| n.is_finite())?;
+    let percent = percent || (max <= 1.0 && number > 1.0);
+    let value = if percent { min + (max - min) * number / 100.0 } else { number };
+    (min <= max).then(|| value.clamp(min, max))
+}
+
+fn set_slider(el: &AXUIElement, id: &str, text: &str, center: (i32, i32)) -> UiaActionResult {
+    let read = |name: &str| ax::get(el, name).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
+    let (min, max) = (read("AXMinValue").unwrap_or(0.0), read("AXMaxValue").unwrap_or(1.0));
+    let Some(want) = slider_value(text, min, max) else {
+        return done(false, format!("Slider {id} takes a number or a percentage, such as 30%"), center);
+    };
+    ax::set(el, "AXValue", &CFNumber::new_f64(want));
+    let Some(now) = read("AXValue") else {
+        return done(false, format!("Slider {id} does not report its value. Drag it instead."), center);
+    };
+    let near = (now - want).abs() <= (max - min) * 0.03;
+    let percent = if max > min { (now - min) / (max - min) * 100.0 } else { 0.0 };
+    let note = if near { "" } else { ". It did not take the value, so drag it instead" };
+    done(near, format!("Slider {id} is at {percent:.0}%{note}"), center)
+}
+
 fn pressed(el: &AXUIElement) -> bool {
     matches!(ax::perform(el, "AXPress"), AXError::Success | AXError::CannotComplete)
 }
@@ -915,6 +948,17 @@ fn browser_tabs(window: &AXUIElement, hwnd: isize, process_name: &str) -> Vec<(B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slider_text_reads_percent_and_plain_numbers() {
+        assert_eq!(slider_value("30%", 0.0, 1.0), Some(0.3));
+        assert_eq!(slider_value(" 30 ", 0.0, 1.0), Some(0.3));
+        assert_eq!(slider_value("0.3", 0.0, 1.0), Some(0.3));
+        assert_eq!(slider_value("30", 0.0, 255.0), Some(30.0));
+        assert_eq!(slider_value("50%", 10.0, 20.0), Some(15.0));
+        assert_eq!(slider_value("900", 0.0, 255.0), Some(255.0));
+        assert_eq!(slider_value("loud", 0.0, 1.0), None);
+    }
 
     #[test]
     fn roles_map_to_the_names_the_agent_already_knows() {

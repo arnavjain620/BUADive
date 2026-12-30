@@ -598,6 +598,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "highlight"
             | "clear_annotations"
             | "app_control"
+            | "set_volume"
             | "wait"
             | "watch_dom"
             | "inspect"

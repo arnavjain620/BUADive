@@ -102,6 +102,10 @@ pub struct ToolExecutor {
     pub uia_signal: Option<UiaChangeSignal>,
     pub numbers: Arc<crate::numbers::NumberOverlayStore>,
     pub(crate) last_shot: Arc<parking_lot::Mutex<Option<ShotTransform>>>,
+    /// The window our last action went to, and when.
+    pub(crate) acted: Arc<parking_lot::Mutex<Option<(isize, Instant)>>>,
+    /// The browser tab our last `open_url` left in front.
+    pub(crate) own_tab: Arc<parking_lot::Mutex<Option<(crate::mac_controls::OwnTab, Instant)>>>,
 }
 
 /// Linux only moves the overlay for an action with an actual screen target.
@@ -181,6 +185,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "screenshot" => "Capturing screen",
         "annotate_screen" | "highlight" => "Highlighting",
         "clear_annotations" => "Clearing highlights",
+        "set_volume" => "Changing the volume",
         "show_numbers" => "Showing numbers",
         "hide_numbers" => "Hiding numbers",
         "click_number" => "Clicking number",
@@ -336,6 +341,8 @@ impl ToolExecutor {
             uia_signal: None,
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
             last_shot: Arc::new(parking_lot::Mutex::new(None)),
+            acted: Arc::default(),
+            own_tab: Arc::default(),
         }
     }
 
@@ -555,8 +562,25 @@ impl ToolExecutor {
                 } else {
                     None
                 };
+                let same_tab = reused_tab.is_none() && !incognito
+                    && args.get("same_tab").and_then(|v| v.as_bool()) == Some(true)
+                    && self.load_in_own_tab(url).await?;
 
-                if let Some((win, tab)) = reused_tab {
+                if same_tab {
+                    summary = format!("Opening {}", short_label(url, 26));
+                    output = format!("Opened URL {url} in the same tab");
+                    if observe_after {
+                        let deadline = Instant::now() + Duration::from_millis(1600);
+                        while Instant::now() < deadline {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            if self.uia.foreground_window_info().await.is_ok_and(|w| w.title != prev_title) {
+                                break;
+                            }
+                        }
+                    }
+                    need_dom_refresh = true;
+                    settle_ms = 85;
+                } else if let Some((win, tab)) = reused_tab {
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
                         "Switched to already-open tab \"{}\" in {} (avoided duplicate tab for {})",
@@ -819,7 +843,10 @@ impl ToolExecutor {
                     .unwrap_or_else(|| {
                         path.is_some_and(|p| p.trim().eq_ignore_ascii_case("downloads"))
                     });
-                let (root, entries) = AppCatalog::list_files_sorted(path, query, 30, sort_newest)?;
+                let (folder, wanted) = (path.map(str::to_string), query.map(str::to_string));
+                let (root, entries) = crate::mac_controls::files(move || {
+                    AppCatalog::list_files_sorted(folder.as_deref(), wanted.as_deref(), 30, sort_newest)
+                }).await?;
                 summary = format!("Listed {} items in {}", entries.len(), root.display());
                 if entries.is_empty() {
                     output = format!("No matching files in {}", root.display());
@@ -847,7 +874,8 @@ impl ToolExecutor {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(1500) as usize;
                 summary = format!("Reading {}", short_label(path, 22));
-                output = AppCatalog::read_file_preview(path, max_chars)?;
+                let file = path.to_string();
+                output = crate::mac_controls::files(move || AppCatalog::read_file_preview(&file, max_chars)).await?;
             }
 
             "list_windows" => {
@@ -1095,8 +1123,12 @@ impl ToolExecutor {
                     }
                 }
 
+                let list = matched_node.filter(|_| !right && !double)
+                    .and_then(|n| Some((crate::mac_controls::list_of(last_snap, n)?, n)));
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
+                } else if let Some((list, entry)) = list {
+                    output = self.choose_option(list, &entry.name, window).await?;
                 } else if let Some(node) = matched_node {
                     if node.is_protected {
                         return Err(anyhow!(
@@ -1277,6 +1309,7 @@ impl ToolExecutor {
 
                 summary = format!("Typing \"{}\"", short_label(text, 18));
                 let matched_node = last_snap.and_then(|s| s.find_node(id, name));
+                let mut chosen = None;
 
 
                 if let Some(node) = matched_node.filter(|n| n.role == "edit" && n.name.to_lowercase().contains("comment")) {
@@ -1286,7 +1319,17 @@ impl ToolExecutor {
                     }
                 }
                 let mut value_set = false;
-                if let Some(node) = matched_node {
+                let choice = matched_node.filter(|n| !n.is_protected)
+                    .and_then(|n| Some((n, crate::mac_controls::wanted_option(n, args)?)));
+                if let Some((list, option)) = choice {
+                    cue(Some(list.center()), "Choosing", false)?;
+                    chosen = Some(self.choose_option(list, option, window).await?);
+                } else if let Some(slider) = matched_node.filter(|n| cfg!(target_os = "macos") && n.role == "slider") {
+                    cue(Some(slider.center()), "Setting", false)?;
+                    let set = self.uia.set_value(&slider.id, text).await?;
+                    anyhow::ensure!(set.used_pattern, "{}", set.message);
+                    chosen = Some(set.message);
+                } else if let Some(node) = matched_node {
                     if node.is_protected {
                         return Err(anyhow!(
                             "Blocked: '{}' is a protected password field; enter credentials manually",
@@ -1329,14 +1372,14 @@ impl ToolExecutor {
                 } else if id.is_some() || name.is_some() {
                     return Err(anyhow!("Typing target missing from the observed window"));
                 } else {
-                    if window != 0 {
-                        let _ = focus_window_by_hwnd(window);
-                    }
+                    self.focus_for_keys(last_snap).await;
                     cue(focus(), "Typing", false)?;
                 }
 
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
+                } else if let Some(chosen) = chosen {
+                    output = chosen;
                 } else {
                     #[cfg(target_os = "linux")]
                     check_cancel()?;
@@ -1413,10 +1456,16 @@ impl ToolExecutor {
                 let node = last_snap
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("select target not found"))?;
-                summary = format!("Selecting \"{}\"", short_label(&node.name, 20));
+                let option = crate::mac_controls::wanted_option(node, args);
+                summary = format!("Selecting \"{}\"", short_label(option.unwrap_or(&node.name), 20));
                 cue((!cfg!(target_os = "linux") || !node.rect.is_empty()).then(|| node.center()), &summary, true)?;
-                match self.uia.select(&node.id).await {
-                    Ok(res) if res.used_pattern => output = res.message,
+                let activation = match option {
+                    Some(_) => None,
+                    None => Some(self.uia.select(&node.id).await),
+                };
+                match activation {
+                    None => output = self.choose_option(node, option.unwrap_or_default(), window).await?,
+                    Some(Ok(res)) if res.used_pattern => output = res.message,
                     _ => {
                         let (cx, cy) = node.center();
                         #[cfg(target_os = "linux")]
@@ -1485,9 +1534,15 @@ impl ToolExecutor {
                         "Active window changed before keyboard input");
                     check_cancel()?;
                 }
-                if window != 0 && !frame_follows_keys {
-                    let _ = focus_window_by_hwnd(window);
+                if !frame_follows_keys {
+                    self.focus_for_keys(last_snap).await;
                 }
+                let opening = cfg!(target_os = "macos") && crate::mac_controls::opens_window(keys);
+                let before = if opening {
+                    Some((foreground_window_rect().map(|w| w.0), self.window_count().await))
+                } else {
+                    None
+                };
                 if let Some((hx, hy)) = hover_xy.filter(|_| !linux_independent) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
@@ -1505,6 +1560,9 @@ impl ToolExecutor {
                     if extra_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(extra_ms)).await;
                     }
+                }
+                if let Some((front, windows)) = before {
+                    self.wait_for_new_window(front, windows).await;
                 }
                 output = format!("Sent hotkey '{}'", keys);
                 need_dom_refresh = true;
@@ -2242,6 +2300,11 @@ impl ToolExecutor {
                 }
             }
 
+            "set_volume" => {
+                output = crate::mac_controls::set_volume(args).await?;
+                summary = output.clone();
+            }
+
             "clear_annotations" => {
                 clear_screen_annotations()?;
                 self.numbers.clear();
@@ -2937,6 +3000,12 @@ impl ToolExecutor {
         // Honest effect detection (D4.0): never infer desktop effect merely from returning Ok(()).
         // Read-only / capture / memory tools complete directly; mutating desktop actions require
         // observed DOM change, CV change, watch trigger, or verified pattern readback when observed.
+        if tool == "open_url" && (observe_after || new_snapshot.is_some()) {
+            self.note_own_tab(new_snapshot.as_ref());
+        }
+        if window != 0 {
+            *self.acted.lock() = Some((window, Instant::now()));
+        }
         let is_read_only_tool = matches!(
             tool,
             "list_apps"
@@ -2955,6 +3024,7 @@ impl ToolExecutor {
                 | "clear_annotations"
                 | "show_numbers"
                 | "hide_numbers"
+                | "set_volume"
         );
         let observed_effect = !aborted_by_user
             && (is_read_only_tool

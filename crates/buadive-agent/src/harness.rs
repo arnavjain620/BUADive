@@ -541,6 +541,8 @@ impl AgentHarness {
         let mut non_nav_actions_executed = 0usize;
         let mut annotation_succeeded = false;
         let mut unexecuted_done_rejects = 0usize;
+        // The model's own answer beats a generic message if nothing better follows.
+        let mut rejected_answer: Option<String> = None;
         let mut premature_done_rejects = 0usize;
         let mut missing_visual_checks = 0usize;
         let mut saw_visual_on_last_turn: bool;
@@ -2256,7 +2258,7 @@ impl AgentHarness {
             }
 
             if !continuous_mode && progress.stalled(&input.text) {
-                final_summary = "Stopped after three turns without progress. Check the active window or give a more specific instruction.".into();
+                final_summary = rejected_answer.take().unwrap_or_else(|| "Stopped after three turns without progress. Check the active window or give a more specific instruction.".into());
                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                     "No progress", &final_summary));
                 break;
@@ -4146,6 +4148,7 @@ impl AgentHarness {
                         && should_reject_unexecuted_done(&input.text, &summary)
                     {
                         unexecuted_done_rejects += 1;
+                        rejected_answer = Some(summary.clone());
                         recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/pastes/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
                         self.traces.push_event(
                             &run_id,
@@ -4153,7 +4156,7 @@ impl AgentHarness {
                                 step,
                                 TraceEventKind::LocalDecision,
                                 "Rejected 0-action hallucinated done",
-                                &recovery_note,
+                                format!("{summary}\n{recovery_note}"),
                             ),
                         );
                         continue;
@@ -4851,6 +4854,7 @@ impl AgentHarness {
                                 && should_reject_unexecuted_done(&input.text, &final_summary)
                             {
                                 unexecuted_done_rejects += 1;
+                                rejected_answer = Some(final_summary.clone());
                                 recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
                                 break;
                             }
@@ -7888,8 +7892,24 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
     if is_clarification_or_incomplete(summary) {
         return false;
     }
-    let sum_low = summary.to_ascii_lowercase();
+    let sum_low = summary.to_ascii_lowercase().replace('’', "'");
+    // "There is no purple download button here" answers a request to click one.
+    if sum_low.starts_with("no ") {
+        return false;
+    }
     let truthful_blocker = [
+        "there's no",
+        "there is no",
+        "there isn't",
+        "there are no",
+        "there aren't",
+        "i see no",
+        "don't see",
+        "do not see",
+        "doesn't have",
+        "does not have",
+        "doesn't exist",
+        "does not exist",
         "could not",
         "couldn't",
         "cannot",
@@ -8102,6 +8122,14 @@ fn rejects_zero_action_hallucinated_done_for_action_goals() {
         "Click the missing button",
         "Could not find that button; please clarify."
     ));
+    for honest in [
+        "There's no purple download button on this page. The page only has a sales table.",
+        "There’s no purple button here.",
+        "No purple download button on this page.",
+        "I don't see a purple button.",
+    ] {
+        assert!(!should_reject_unexecuted_done("click the purple download button", honest), "{honest}");
+    }
 }
 
 #[test]

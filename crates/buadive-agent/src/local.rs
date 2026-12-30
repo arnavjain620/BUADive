@@ -643,7 +643,32 @@ fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
         "maximize" | "maximize window" | "maximize this" | "maximize this window" => {
             Some(("window_control", json!({"action": "maximize", "title": ""})))
         }
-        _ => None,
+        _ => volume_level(cmd).map(|level| ("set_volume", json!({"level": level}))),
+    }
+}
+
+/// The level in "set the volume to 30 percent".
+fn volume_level(cmd: &str) -> Option<u8> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let words: Vec<&str> = cmd.split_whitespace().filter(|w| !matches!(*w, "the" | "my" | "mac" | "mac's" | "please" | "percent" | "%")).collect();
+    let (number, rest) = words.split_last()?;
+    let verb = match rest {
+        ["volume"] | ["volume", "to" | "at"] => true,
+        ["set" | "turn" | "put" | "change", "volume", "to" | "at"] => true,
+        ["turn", "volume", "up" | "down", "to"] | ["turn", "up" | "down", "volume", "to"] => true,
+        _ => false,
+    };
+    number.trim_end_matches('%').parse().ok().filter(|n| verb && *n <= 100)
+}
+
+/// Mute keys only toggle, so "unmute" would silence a Mac that is not muted.
+fn mute(on: bool) -> (&'static str, Value) {
+    if cfg!(target_os = "macos") {
+        ("set_volume", json!({"muted": on}))
+    } else {
+        ("hotkey", json!({"keys": "volume_mute"}))
     }
 }
 
@@ -1283,7 +1308,7 @@ pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> 
             if is_youtube_watch {
                 return Some(("hotkey", json!({"keys": "m"})));
             }
-            Some(("hotkey", json!({"keys": "volume_mute"})))
+            Some(mute(true))
         }
         "unmute" | "unmute it" | "unmute video" | "unmute the video" => {
             if let Some(hit) = find_yt_btn(&["Unmute (m)", "Unmute keyboard shortcut m"]) {
@@ -1292,7 +1317,7 @@ pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> 
             if is_youtube_watch {
                 return Some(("hotkey", json!({"keys": "m"})));
             }
-            Some(("hotkey", json!({"keys": "volume_mute"})))
+            Some(mute(false))
         }
         "fullscreen" | "full screen" | "make it fullscreen" | "make it full screen" => {
             if let Some(hit) = find_yt_btn(&["Full screen (f)", "Full screen keyboard shortcut f"]) {
@@ -1587,6 +1612,12 @@ mod tests {
         assert_eq!(early_launch(&final_ev("Next tab"), None).unwrap().args["keys"], "ctrl+tab");
         assert_eq!(early_launch(&final_ev("Page down"), None).unwrap().args["keys"], "pagedown");
         assert_eq!(early_launch(&final_ev("Volume up"), None).unwrap().args["keys"], "volume_up");
+        #[cfg(target_os = "macos")]
+        for (said, level) in [("Set the volume to 30.", 30), ("turn the volume down to 15%", 15), ("volume 50 percent", 50)] {
+            let set = early_launch(&final_ev(said), None).unwrap();
+            assert_eq!((set.tool, &set.args["level"]), ("set_volume", &json!(level)), "{said}");
+        }
+        assert!(volume_level("set the volume to 300").is_none() && volume_level("open chapter 30").is_none());
 
         // Playback mini-actions work across Spotify/YouTube/general media players
         let mut yt_snap = UiSnapshot::default();
@@ -1594,7 +1625,8 @@ mod tests {
         yt_snap.window.process_name = "Spotify.exe".into();
         assert_eq!(playback("Pause", &yt_snap).unwrap().1["keys"], "media_play_pause");
         assert_eq!(playback("Play", &yt_snap).unwrap().1["keys"], "media_play_pause");
-        assert_eq!(playback("Mute", &yt_snap).unwrap().1["keys"], "volume_mute");
+        assert_eq!(playback("Mute", &yt_snap), Some(mute(true)));
+        assert_eq!(playback("Unmute", &yt_snap), Some(mute(false)));
         assert_eq!(playback("Skip forward", &yt_snap).unwrap().1["keys"], "right");
     }
 

@@ -239,6 +239,14 @@ impl AppCatalog {
         if !root.exists() {
             return Err(anyhow!("directory not found: {}", root.display()));
         }
+        // An unreadable folder must not look like an empty one.
+        std::fs::read_dir(&root).map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => anyhow!(
+                "BUA Dive is not allowed to read {}. The user can allow it in the system's privacy settings under Files & Folders.",
+                root.display()
+            ),
+            _ => anyhow!("could not read {}: {e}", root.display()),
+        })?;
         let q = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
         let mut entries = Vec::new();
         let max_depth = if q.is_some() { 3 } else { 1 };
@@ -348,6 +356,24 @@ fn collect_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_is_reported_not_shown_as_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("buadive-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().to_string();
+        assert!(AppCatalog::list_files_sorted(Some(&path), None, 5, false).unwrap().1.is_empty());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = AppCatalog::list_files_sorted(Some(&path), None, 5, false);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        // The root account may read everything.
+        if let Err(e) = denied {
+            assert!(e.to_string().contains("not allowed to read"), "{e}");
+        }
+    }
 
     #[test]
     fn fast_catalog_indexes_builtins_and_resolves_known_folders() {

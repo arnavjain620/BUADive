@@ -22,6 +22,7 @@ pub mod fixture;
 pub mod gate;
 pub mod harness;
 pub mod lens_flow;
+mod mac_controls;
 mod marks;
 pub mod model_profile;
 pub mod numbers;
