@@ -4276,7 +4276,10 @@ impl AgentHarness {
                             continue;
                         }
                     }
-                    final_success = !is_clarification_or_incomplete(&summary);
+                    let false_claim = model_executed_actions == 0 && local_actions_count == 0
+                        && claims_untaken_change(&input.text, &summary);
+                    let summary = if false_claim { NOTHING_DONE.to_string() } else { summary };
+                    final_success = !false_claim && !is_clarification_or_incomplete(&summary);
                     final_quiet = quiet;
                     final_summary = summary;
                     if final_success && !pending.is_empty() {
@@ -4877,7 +4880,12 @@ impl AgentHarness {
                                 );
                                 break;
                             }
-                            final_success = !is_clarification_or_incomplete(&final_summary);
+                            let false_claim = model_executed_actions == 0 && local_actions_count == 0
+                                && claims_untaken_change(&input.text, &final_summary);
+                            if false_claim {
+                                final_summary = NOTHING_DONE.into();
+                            }
+                            final_success = !false_claim && !is_clarification_or_incomplete(&final_summary);
                             final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true);
                             if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
                                 transition = Some(Change::Finished);
@@ -7985,14 +7993,7 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
-    // These only ask for a change when they open the request: "set the country", not "a set of".
-    let asks_change = match tokens.as_slice() {
-        ["set" | "change" | "rename" | "move" | "reserve" | "remove" | "untick" | "tick" | "switch", ..] => true,
-        ["turn", "on" | "off", ..] => true,
-        ["add", next, ..] => *next != "up",
-        _ => false,
-    };
-    if asks_change {
+    if asks_change(goal) {
         return true;
     }
     for (i, &tok) in tokens.iter().enumerate() {
@@ -8007,6 +8008,25 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         }
     }
     false
+}
+
+/// These only ask for a change when they open the request: "set the country", not "a set of".
+fn asks_change(goal: &str) -> bool {
+    let low = goal.to_ascii_lowercase();
+    let mut words = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty());
+    match (words.next().unwrap_or(""), words.next().unwrap_or("")) {
+        ("set" | "change" | "rename" | "move" | "reserve" | "remove" | "untick" | "tick" | "switch", _) => true,
+        ("turn", "on" | "off") => true,
+        ("add", next) => next != "up",
+        _ => false,
+    }
+}
+
+const NOTHING_DONE: &str = "I didn't change anything: the model said it was done without taking a step. Please ask again, or choose a stronger model in Settings.";
+
+/// A model that repeats its claim after being told that nothing ran.
+fn claims_untaken_change(goal: &str, summary: &str) -> bool {
+    asks_change(goal) && should_reject_unexecuted_done(goal, summary)
 }
 
 /// Some models say they can't open or read something without having tried.
@@ -8152,6 +8172,9 @@ fn rejects_zero_action_hallucinated_done_for_action_goals() {
     let country = "set the shipping country to new zealand";
     assert!(should_reject_unexecuted_done(country, "Set the shipping country to New Zealand."));
     assert!(!should_reject_unexecuted_done(country, "It is already New Zealand."));
+    assert!(claims_untaken_change(country, "Set the shipping country to New Zealand."));
+    assert!(!claims_untaken_change(country, "I couldn't find New Zealand."));
+    assert!(!claims_untaken_change("what type of tea is this", "It is green tea."));
     assert!(!should_reject_unexecuted_done("add up the q1 numbers", "Q1 adds up to 1,204."));
     assert!(!should_reject_unexecuted_done("what is a set of numbers called", "A set."));
     assert!(gave_up_untried("I can’t read budget.csv in this read-only desktop session."));
