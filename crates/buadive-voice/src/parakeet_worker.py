@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import struct
 import sys
-import time
 
 RATE = 16_000
 LIMIT = 32 * RATE
@@ -65,7 +64,6 @@ class Decoder:
 
     def reset(self):
         self.audio.clear()
-        self.preview, self.decoded, self.cost = "", 0, 0.0
 
     def decode(self, data):
         # Avoid the STFT padding edge case on very short utterances.
@@ -86,14 +84,11 @@ class Decoder:
             raise ValueError("Utterance too long")
         self.audio.extend(data)
         if op == b"P":
-            # Long or slow passes run less often, so previews never fall behind the microphone.
-            fresh = (len(self.audio) - self.decoded) / 4 / RATE
-            if fresh >= 3 * self.cost:
-                started = time.monotonic()
-                # Punctuation at the end of a preview is a guess that the next words often undo.
-                self.preview = self.decode(bytes(self.audio)).rstrip(" .,?!")
-                self.cost, self.decoded = time.monotonic() - started, len(self.audio)
-            return self.preview
+            # Punctuation at the end of a preview is a guess that the next words often undo.
+            return self.decode(bytes(self.audio)).rstrip(" .,?!")
+        if op == b"S":
+            # The user went quiet. This becomes the final text unless they go on.
+            return self.decode(bytes(self.audio))
         audio = bytes(self.audio)
         self.reset()
         return self.decode(audio)
@@ -113,7 +108,7 @@ def serve(model, src, out):
         if len(header) != 5:
             raise ValueError("Truncated request")
         op, count = struct.unpack("<cI", header)
-        if op not in (b"P", b"F", b"R", b"W") or count > LIMIT or (op in (b"R", b"W") and count):
+        if op not in (b"P", b"S", b"F", b"R", b"W") or count > LIMIT or (op in (b"R", b"W") and count):
             raise ValueError("Invalid PCM request")
         data = src.read(4 * count)
         if len(data) != 4 * count:

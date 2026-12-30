@@ -5,7 +5,8 @@ use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
 use crate::speaker::{SpeakerProfile, SpeakerVerifier};
 use crate::speech_out::SpeechFeedbackGuard;
-use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
+use crate::steerer::{final_signal, IncrementalWordSteerer, SteerDecision};
+use crate::turn::Turn;
 use anyhow::{anyhow, Result};
 use buadive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -28,7 +29,6 @@ pub struct VoiceUiState {
     pub backend_label: String,
     pub partial_transcript: String,
     pub last_heard: String,
-    #[cfg(target_os = "linux")]
     /// Only actual VAD frames refresh the indicator, never background RMS.
     pub last_voice_frame: Option<Instant>,
     pub rms_level: f32,
@@ -340,7 +340,7 @@ fn run_with_config(
                     st.backend_label = "Loading speech model…".into();
                     st.last_error = None;
                 }
-                match SpeechBackend::load_for_voice(cfg) {
+                match SpeechBackend::load_again(cfg) {
                     Ok(eng) => {
                         let label = eng.label();
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
@@ -631,7 +631,7 @@ enum OpenMic {
 /// Starts the microphone without the driver's effects.
 #[cfg(windows)]
 fn start_raw_mic(dev_name: &str) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(4096);
     let mic = crate::raw_mic::RawMic::open(dev_name, move |rate, channels| {
         let mut resampler = Resampler16k::new(rate, channels);
         move |data: &[f32]| {
@@ -670,8 +670,8 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(
         sample_fmt
     );
     // Audio arrives in chunks of about 10 ms and is dropped once this is full. Qwen3 can take seconds
-    // to decode a long window on a slow CPU, so keep about 10 s.
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
+    // to decode a long window on a slow CPU, so keep about 40 s.
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(4096);
     let stream = build_resampled_input_stream(device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
     Ok((OpenMic::Shared { _stream: stream }, pcm_rx))
@@ -714,7 +714,65 @@ fn run_continuous_listening(
     let pcm_rx = quiet.as_ref().map(|mic| mic.audio()).or(pcm_rx);
     let pcm_rx = pcm_rx.ok_or_else(|| anyhow!("no microphone started"))?;
     ui.write().mic_name = dev_name;
+    #[cfg(target_os = "macos")]
+    let same_output = || quiet.as_ref().is_none_or(|mic| mic.output_unchanged());
+    #[cfg(not(target_os = "macos"))]
+    let same_output = || true;
+    listen_to(
+        pcm_rx, &same_output, stt, steerer, vad, hub, ui, listening_flag, confirm_intercept,
+        confirm_transcript, cmd_rx, selected_device, contextual_correction, corrector, speaker_verifier,
+        speech_guard, #[cfg(target_os = "linux")] user_activated,
+    )
+}
 
+/// Plays 16 kHz sound into the code that handles the microphone, at the speed it was spoken.
+/// Nothing is recorded or heard. The utterances arrive on `hub`.
+pub fn rehearse(cfg: &VoiceConfig, stt: &mut SpeechBackend, hub: &SteeringHub, sound: Vec<f32>) -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(4096);
+    let (_commands, cmd_rx) = mpsc::channel();
+    let player = std::thread::spawn(move || {
+        let started = Instant::now();
+        for (index, chunk) in sound.chunks(160).enumerate() {
+            let due = Duration::from_millis(10 * (index as u64 + 1));
+            std::thread::sleep(due.saturating_sub(started.elapsed()));
+            if tx.try_send(chunk.to_vec()).is_err() { return; }
+        }
+    });
+    let mut vad = VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), cfg.vad_silence_ms.clamp(380, 1100), 32);
+    stt.wake();
+    let result = listen_to(
+        &rx, &|| true, stt, &mut IncrementalWordSteerer::new(cfg.steer_word_stride), &mut vad, hub,
+        &Arc::default(), &Arc::new(AtomicBool::new(true)), &Arc::default(), &Arc::default(), &cmd_rx,
+        &mut None, cfg.contextual_correction, &ContextSpeechCorrector::new(),
+        &SpeakerVerifier::new(false, cfg.speaker_threshold, None), &SpeechFeedbackGuard::default(),
+        #[cfg(target_os = "linux")] &mut true,
+    );
+    stt.reset();
+    let _ = player.join();
+    result.map(|_| ())
+}
+
+/// Handles sound until the microphone is turned off or changes.
+#[allow(clippy::too_many_arguments)]
+fn listen_to(
+    pcm_rx: &mpsc::Receiver<Vec<f32>>,
+    same_output: &dyn Fn() -> bool,
+    stt: &mut SpeechBackend,
+    steerer: &mut IncrementalWordSteerer,
+    vad: &mut VadEngine,
+    hub: &SteeringHub,
+    ui: &Arc<RwLock<VoiceUiState>>,
+    listening_flag: &Arc<AtomicBool>,
+    confirm_intercept: &Arc<AtomicBool>,
+    confirm_transcript: &Arc<RwLock<String>>,
+    cmd_rx: &mpsc::Receiver<VoiceCmd>,
+    selected_device: &mut Option<String>,
+    contextual_correction: bool,
+    corrector: &ContextSpeechCorrector,
+    speaker_verifier: &SpeakerVerifier,
+    speech_guard: &SpeechFeedbackGuard,
+    #[cfg(target_os = "linux")] user_activated: &mut bool,
+) -> Result<ListenExit> {
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
     let mut ring = AudioRingBuffer::new(48);
@@ -737,11 +795,19 @@ fn run_continuous_listening(
     let mut exit_reason = ListenExit::Muted;
     let silence_limit = vad.silence_limit_frames();
     let fuzzy_names = stt.allows_fuzzy_names();
+    // Where the recognizer writes punctuation, the text decides how long a pause ends the turn.
+    let by_text = stt.marks_sentence_ends();
+    let mut turn = Turn::new(silence_limit as u64 * 32);
+    // An utterance that ended in the middle of a sentence. What is said next belongs to it.
+    let mut unfinished: Option<Unfinished> = None;
+    let mut said_before = String::new();
+    // The microphone was turned off in the middle of an utterance: hand over what was said.
+    let mut flush = false;
     let mut missed = 0;
     #[cfg(target_os = "macos")]
     let mut output_checked = Instant::now();
 
-    while listening_flag.load(Ordering::SeqCst) {
+    while listening_flag.load(Ordering::SeqCst) || (by_text && stream_active && !flush) {
         let mut switch_now = false;
         while let Ok(c) = cmd_rx.try_recv() {
             match c {
@@ -765,22 +831,24 @@ fn run_continuous_listening(
                 }
             }
         }
-        if switch_now || !listening_flag.load(Ordering::SeqCst) {
+        flush = !listening_flag.load(Ordering::SeqCst);
+        if switch_now || flush && !(by_text && stream_active && matches!(exit_reason, ListenExit::Muted)) {
             break;
         }
 
         #[cfg(target_os = "macos")]
-        if let Some(mic) = &quiet {
-            if !stream_active && output_checked.elapsed() >= Duration::from_secs(1) {
-                output_checked = Instant::now();
-                if !mic.output_unchanged() {
-                    exit_reason = ListenExit::SwitchDevice;
-                    break;
-                }
+        if !stream_active && output_checked.elapsed() >= Duration::from_secs(1) {
+            output_checked = Instant::now();
+            if !same_output() {
+                exit_reason = ListenExit::SwitchDevice;
+                break;
             }
         }
 
         let chunk = match pcm_rx.recv_timeout(Duration::from_millis(35)) {
+            first if flush => {
+                first.into_iter().chain(pcm_rx.try_iter()).flatten().chain([0.; 1024]).collect()
+            }
             Ok(c) => {
                 missed = 0;
                 c
@@ -793,6 +861,11 @@ fn run_continuous_listening(
                 missed += 1;
                 continue;
             }
+            // The microphone is gone, but not what was said.
+            Err(mpsc::RecvTimeoutError::Disconnected) if by_text && stream_active => {
+                flush = true;
+                vec![0.; 1024]
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
@@ -800,7 +873,11 @@ fn run_continuous_listening(
         while acc.len() >= 512 {
             let frame: Vec<f32> = acc.drain(..512).collect();
             session_samples_16k = session_samples_16k.saturating_add(512);
-            let (voiced, rms, _prob, ended) = vad.process(&frame);
+            let (mut voiced, rms, _prob, ended) = vad.process(&frame);
+            if by_text && stream_active {
+                voiced = turn.hear(voiced, rms);
+                if voiced { stt.resume(); } else if turn.quiet >= Turn::SETTLE { stt.settle(); }
+            }
             let now_ms = session_clock.elapsed().as_millis() as u64;
             if voiced {
                 last_voiced_ms = Some(now_ms);
@@ -809,8 +886,8 @@ fn run_continuous_listening(
 
             {
                 let mut st = ui.write();
-                #[cfg(target_os = "linux")]
                 if voiced { st.last_voice_frame = Some(Instant::now()); }
+                if by_text { st.reloading = stt.slow(); }
                 st.rms_level = rms;
                 st.waveform.rotate_left(1);
                 st.waveform[15] = (rms * 32.0).clamp(0.06, 1.0);
@@ -822,7 +899,8 @@ fn run_continuous_listening(
                     speech_guard.cancel_on_barge_in();
                     stt.begin_stream()?;
                     stream_active = true;
-                    utterance = crate::steerer::next_session();
+                    let earlier = unfinished.take().filter(|u| Instant::now() < u.until && u.epoch == hub.cancel_epoch());
+                    utterance = earlier.as_ref().map_or_else(crate::steerer::next_session, |u| u.utterance);
                     utterance_onset_ms = Some(now_ms);
                     last_voiced_ms = Some(now_ms);
                     utterance_pcm.clear();
@@ -833,13 +911,21 @@ fn run_continuous_listening(
                         partials.prepared = false;
                     }
                     steerer.reset();
+                    said_before.clear();
+                    if let Some(earlier) = earlier {
+                        steerer.resume(&earlier.text, earlier.revision);
+                        said_before = earlier.text;
+                    }
+                    turn.reset();
+                    turn.hear(true, rms);
                     last_partial.clear();
                     speech_frames = 0;
                     quiet_frames = 0;
 
-                    // Replay ONLY unconsumed ring frames (up to 14 frames / ~448ms) so opening
-                    // interruption syllables ("no, Ahmed") are never clipped or double-fed!
-                    let lead = ring.take_unconsumed_pcm(14);
+                    // Replay ONLY unconsumed ring frames so opening interruption syllables
+                    // ("no, Ahmed") are never clipped or double-fed! A soft first word can come
+                    // well before the first frame that is clearly a voice.
+                    let lead = ring.take_unconsumed_pcm(if by_text { 25 } else { 14 });
                     if !lead.is_empty() {
                         if utterance_pcm.len() < 48_000 {
                             utterance_pcm.extend_from_slice(&lead);
@@ -853,6 +939,9 @@ fn run_continuous_listening(
                         continue;
                     }
                 } else {
+                    if let Err(error) = stt.keep_warm() {
+                        if stt.failed() { return Err(error); }
+                    }
                     continue;
                 }
             }
@@ -863,7 +952,8 @@ fn run_continuous_listening(
             } else {
                 quiet_frames += 1;
             }
-            ring.mark_consumed(frame_seq);
+            // The pause after an utterance may hold the soft start of the next one.
+            if !by_text || quiet_frames <= 4 { ring.mark_consumed(frame_seq); }
             if voiced && utterance_pcm.len() < 48_000 {
                 utterance_pcm.extend_from_slice(&frame);
             }
@@ -878,6 +968,8 @@ fn run_continuous_listening(
                 };
                 // D4.1 §2: Preserve trailing decoder boundary information BEFORE trimming!
                 let had_trailing_ws = text.ends_with(char::is_whitespace);
+                turn.read(&text, stt.covered());
+                let text = join_speech(&said_before, &text);
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     #[cfg(target_os = "linux")]
@@ -1047,7 +1139,12 @@ fn run_continuous_listening(
                 && hub.accepts_short_pause(&last_partial);
             #[cfg(not(target_os = "linux"))]
             let navigation_done = false;
-            let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
+            let vad_done = if by_text {
+                // `flush` ends the turn once everything that was recorded has been heard.
+                (flush && acc.len() < 512) || stt.settled().is_some_and(|text| turn.over(text)) || turn.stalled(stt.covered())
+            } else {
+                ended || quiet_frames >= silence_limit || navigation_done
+            };
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
                 let final_text = match stt.finalize() {
@@ -1058,8 +1155,11 @@ fn run_continuous_listening(
                 let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
                 } else {
-                    final_text.trim().to_string()
+                    join_speech(&said_before, final_text.trim())
                 };
+                // Noise can sound like "yeah", so a reply has to last as long as a spoken word.
+                let reply = turn.voiced >= 5
+                    && (hub.awaiting_reply() && crate::steerer::is_reply(&chosen_raw) || crate::steerer::is_go_ahead(&chosen_raw));
 
                 // A task can end while the final decode is still running.
                 // An aside heard during that task must not become a new goal.
@@ -1079,7 +1179,7 @@ fn run_continuous_listening(
                     }
                 } else if cfg!(target_os = "linux") && is_cancel_command(&chosen_raw) {
                     if speech_epoch == hub.cancel_epoch() { hub.request_cancel(); }
-                } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) && in_audience(&chosen_raw) {
+                } else if !chosen_raw.is_empty() && (reply || !is_filler_noise(&chosen_raw)) && in_audience(&chosen_raw) {
                     let is_stop = !cfg!(target_os = "linux") && is_cancel_command(&chosen_raw);
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
                     let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
@@ -1120,6 +1220,13 @@ fn run_continuous_listening(
                     } else if let Some(fin) = steerer.finalize_utterance(&chosen) {
                         #[cfg(target_os = "linux")]
                         { ui.write().last_heard = chosen.clone(); }
+                        let join = if max_len { JOIN_HANGING } else { join_within(&chosen) };
+                        if by_text && !flush && !join.is_zero() {
+                            unfinished = Some(Unfinished {
+                                text: chosen.clone(), utterance, revision: fin.revision,
+                                until: Instant::now() + join, epoch: speech_epoch,
+                            });
+                        }
                         let mut ev = final_event(fin)
                             .in_session(session)
                             .in_utterance(utterance)
@@ -1164,11 +1271,39 @@ fn run_continuous_listening(
     Ok(exit_reason)
 }
 
+/// How soon speech must go on to belong to a sentence that a pause cut off.
+/// A text that could be complete may be followed by a separate request instead.
+const JOIN_OPEN: Duration = Duration::from_millis(1500);
+const JOIN_HANGING: Duration = Duration::from_secs(4);
+
+fn join_within(text: &str) -> Duration {
+    match crate::turn::progress(text) {
+        crate::turn::Progress::Finished => Duration::ZERO,
+        crate::turn::Progress::Open => JOIN_OPEN,
+        crate::turn::Progress::Hanging => JOIN_HANGING,
+    }
+}
+
+struct Unfinished {
+    text: String,
+    utterance: u64,
+    revision: u64,
+    until: Instant,
+    epoch: u64,
+}
+
+/// Puts the two halves of a sentence together.
+fn join_speech(earlier: &str, text: &str) -> String {
+    let earlier = earlier.trim_end().trim_end_matches(['.', ',', '?', '!', '…']);
+    if earlier.is_empty() || text.trim().is_empty() { return text.to_owned(); }
+    format!("{earlier} {text}")
+}
+
 // Preserve the revision allocated before reset. An unchanged partial needs
 // one explicit end, so pending work can finish without scheduling it again.
 fn final_event(fin: crate::steerer::FinalizedSpeech) -> SteerEvent {
     if fin.text_changed {
-        let sig = classify_speech_signal(&fin.full);
+        let sig = final_signal(&fin.full);
         SteerEvent::voice_final(fin.full, fin.word_count)
             .with_revision(fin.revision)
             .with_signal(sig)
@@ -1503,7 +1638,7 @@ fn confirmation_and_stray_speech_do_not_redirect_a_command() {
 }
 
 fn is_filler_noise(text: &str) -> bool {
-    !crate::steerer::has_actionable_text(text)
+    !crate::steerer::has_actionable_text(text) || crate::steerer::is_chatter(text)
 }
 
 /// Live diagnostic probe for `buadive test-mic`: opens default WASAPI input, records `duration_ms`,

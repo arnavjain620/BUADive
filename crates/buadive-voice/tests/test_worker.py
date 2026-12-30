@@ -62,11 +62,9 @@ class TestWorker(unittest.TestCase):
         d.mel = lambda data, _: data
         block = bytes(7680 * 4)
         self.assertEqual(d.process(b"P", block), "7680")
-        d.cost = 0.0
         self.assertEqual(d.process(b"P", block), "15360", "a preview covers all of the audio")
-        d.cost = 10.0
-        self.assertEqual(d.process(b"P", block), "15360", "a slow Mac keeps the last preview")
-        self.assertEqual(d.process(b"F", bytes(500 * 4)), "23540.", "the final pass never skips audio")
+        self.assertEqual(d.process(b"S", bytes(320 * 4)), "15680.", "a pause keeps its punctuation and the audio")
+        self.assertEqual(d.process(b"F", bytes(500 * 4)), "16180.", "the final pass never skips audio")
         self.assertEqual(d.process(b"F", bytes(2000 * 4)), "2000.")
         d.process(b"P", block)
         self.assertEqual(d.process(b"W", b""), "")

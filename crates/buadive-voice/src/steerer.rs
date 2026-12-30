@@ -335,6 +335,14 @@ impl IncrementalWordSteerer {
         }
     }
 
+    /// Goes on with an utterance that a long pause seemed to have ended.
+    pub(crate) fn resume(&mut self, text: &str, revision: u64) {
+        self.reset();
+        self.last_steered_words = text.split_whitespace().map(str::to_string).collect();
+        self.has_started = true;
+        self.revision = revision;
+    }
+
     /// Allocates the strictly monotonic final revision BEFORE resetting the steerer (D4.1 §3).
     /// Always returns `Some(FinalizedSpeech)` for non-empty utterances — even when final text
     /// matches the last partial verbatim (`text_changed: false`) — so callers emit one explicit
@@ -408,33 +416,84 @@ fn normalized_tokens_eq(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && common_normalized_prefix_len(a, b) == a.len()
 }
 
+/// The words of an utterance that aren't filler, without case and punctuation.
+fn meaningful(words: &[String]) -> Vec<String> {
+    words
+        .iter()
+        .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase())
+        .filter(|clean| !clean.is_empty() && !is_filler_word(clean))
+        .collect()
+}
+
+/// "Open" or "Can you close": what to act on probably follows. "Yes, close" is a whole answer.
+pub(crate) fn is_bare_verb_request(raw: &str) -> bool {
+    let words: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+    let first = words.first().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase());
+    if matches!(first.as_deref(), Some("yes" | "yeah" | "yep" | "yup" | "no" | "sure" | "ok" | "okay")) {
+        return false;
+    }
+    matches!(meaningful(&words).as_slice(), [one] if is_bare_verb(one))
+}
+
+/// One stray word such as "good" or "which" that asks for nothing.
+pub(crate) fn is_chatter(raw: &str) -> bool {
+    let words: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+    match meaningful(&words).as_slice() {
+        [] => true,
+        [one] => is_chatter_word(one),
+        _ => false,
+    }
+}
+
+/// Whether this can answer a question BUA Dive just asked. Then "yes", "no", "do that" and "the
+/// first one" mean something, and only hesitation doesn't.
+pub(crate) fn is_reply(raw: &str) -> bool {
+    raw.split_whitespace().any(|w| {
+        let clean: String = w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        !clean.is_empty() && !matches!(clean.as_str(),
+            "uh" | "um" | "uhm" | "umm" | "erm" | "ah" | "oh" | "hmm" | "hm" | "mm" | "mhm" | "huh" | "like"
+            | "so" | "and" | "well" | "but" | "the" | "a" | "an" | "i" | "you" | "know")
+    })
+}
+
+/// "Do that" refers to what was just said, so it is a request even if nothing was asked.
+pub(crate) fn is_go_ahead(raw: &str) -> bool {
+    let text: String = raw.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>().to_lowercase();
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    while matches!(words.first(), Some(&("yes" | "yeah" | "yep" | "ok" | "okay" | "sure" | "please" | "just" | "so" | "um" | "uh"))) {
+        words.remove(0);
+    }
+    if words.last() == Some(&"please") { words.pop(); }
+    matches!(words.as_slice(), ["go", "ahead"] | ["do", "it" | "that" | "this" | "those" | "both" | "all"]
+        | ["do", "it" | "that" | "this", "again" | "now"] | ["do", "both" | "all", "of", "them"])
+}
+
+/// The signal of a finished utterance. What looks like filler in the middle of a sentence is
+/// everything the user wanted to say once they stop.
+pub(crate) fn final_signal(raw: &str) -> SteerSignal {
+    match classify_speech_signal(raw) {
+        SteerSignal::PrepareSession => SteerSignal::Speech,
+        signal => signal,
+    }
+}
+
 /// Initial partial starter check: in addition to skipping filler words, also waits 1 more word
 /// if the ONLY non-filler token so far is a bare transitive verb with no target yet
 /// (e.g. `"Can you open"` -> waits ~250ms for `"Can you open Paint"`!).
 fn has_actionable_starter(words: &[String]) -> bool {
-    let meaningful: Vec<String> = words
-        .iter()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase()
-        })
-        .filter(|clean| !clean.is_empty() && !is_filler_word(clean))
-        .collect();
-    if meaningful.is_empty() {
-        return false;
+    match meaningful(words).as_slice() {
+        [] => false,
+        [one] => !is_bare_verb(one) && !is_chatter_word(one),
+        _ => true,
     }
-    if meaningful.len() == 1
-        && (buadive_core::russian::is_bare_verb(&meaningful[0])
-            || buadive_core::arabic::is_bare_verb(&meaningful[0])
-            || buadive_core::romanian::is_bare_verb(&meaningful[0]))
-    {
-        return false;
-    }
-    if meaningful.len() == 1
-        && matches!(
-            meaningful[0].as_str(),
+}
+
+fn is_bare_verb(word: &str) -> bool {
+    buadive_core::russian::is_bare_verb(word)
+        || buadive_core::arabic::is_bare_verb(word)
+        || buadive_core::romanian::is_bare_verb(word)
+        || matches!(
+            word,
             "open"
                 | "launch"
                 | "start"
@@ -462,7 +521,13 @@ fn has_actionable_starter(words: &[String]) -> bool {
                 | "send"
                 | "text"
                 | "message"
-                | "see"
+        )
+}
+
+fn is_chatter_word(word: &str) -> bool {
+    matches!(
+            word,
+            "see"
                 | "cant"
                 | "dont"
                 | "first"
@@ -476,10 +541,6 @@ fn has_actionable_starter(words: &[String]) -> bool {
                 | "then"
                 | "which"
         )
-    {
-        return false;
-    }
-    true
 }
 
 pub fn has_actionable_text(raw: &str) -> bool {
@@ -505,7 +566,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         return SteerSignal::Stop;
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually")
         || ["wait,", "wait ", "hold on", "actually,", "actually ", "no, wait", "no wait"]
             .iter().any(|p| text.starts_with(p))
@@ -513,7 +574,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         return SteerSignal::Hold;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     {
         // A correction with a payload must reach the agenda. A Hold ends the
         // current turn, so using it for "actually, use Chrome" loses the request.
@@ -1018,6 +1079,42 @@ mod tests {
     }
 
     #[test]
+    fn short_finished_utterances_are_requests() {
+        // Said after "close those too?", this was thrown away.
+        for text in ["Yes, yes, yes, close.", "Close.", "Play."] {
+            assert_eq!(final_signal(text), SteerSignal::Speech, "{text}");
+            assert!(has_actionable_text(text) && !is_chatter(text), "{text}");
+        }
+        assert_eq!(final_signal("Stop."), SteerSignal::Stop);
+        for text in ["Good.", "Which", "Um, so", "Yeah."] {
+            assert!(is_chatter(text), "{text}");
+        }
+        for text in ["Yes.", "No.", "Do that.", "Go ahead.", "The first one.", "Sure.", "Okay."] {
+            assert!(is_reply(text), "{text}");
+        }
+        for text in ["Do that.", "Yes, do it please.", "Okay, go ahead."] {
+            assert!(is_go_ahead(text), "{text}");
+        }
+        for text in ["Yes.", "Okay.", "Do", "So do I.", "Don't do that."] {
+            assert!(!is_go_ahead(text), "{text}");
+        }
+        for text in ["", "Um.", "Uh, so", "Hmm.", "And, um, the"] {
+            assert!(!is_reply(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_resumed_utterance_continues_its_revisions() {
+        let mut s = IncrementalWordSteerer::new(3);
+        s.resume("I want you to open the", 5);
+        match s.on_partial_adaptive("I want you to open the calendar and check it ", false).0 {
+            SteerDecision::EmitPartial { is_initial, .. } => assert!(!is_initial),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.revision() > 5);
+    }
+
+    #[test]
     fn adaptive_policy_handles_stop_hold_filler_prep_two_word_launch_and_dependencies() {
         let mut s = IncrementalWordSteerer::new(3);
         // Filler triggers PrepareSession once without spending a planning turn
@@ -1045,9 +1142,9 @@ mod tests {
         assert_eq!(classify_speech_signal("Stop"), SteerSignal::Stop);
         assert_eq!(classify_speech_signal("Wait, pause it"), SteerSignal::Hold);
         assert_eq!(classify_speech_signal("Actually"), SteerSignal::Hold);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         assert_eq!(classify_speech_signal("Actually use Chrome"), SteerSignal::Hold);
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         for correction in ["Actually use Chrome", "Actually, make it blue", "Wait, open Firefox"] {
             assert_eq!(classify_speech_signal(correction), SteerSignal::Speech, "{correction}");
         }

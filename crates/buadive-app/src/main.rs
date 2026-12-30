@@ -100,10 +100,17 @@ enum Commands {
         #[arg(long)]
         discover: bool,
     },
-    /// Verify local streaming STT (GGUF or --model mlx:parakeet-v2, optional --wav real speech test)
+    /// Verify local streaming STT (GGUF or --model mlx:parakeet-v2). Each --wav is played, without
+    /// sound, into the code that handles the microphone.
     TestStt {
         #[arg(long)]
-        wav: Option<String>,
+        wav: Vec<String>,
+        /// Start speaking while the speech model is still loading
+        #[arg(long)]
+        cold: bool,
+        /// Speak as if BUA Dive had just asked a question
+        #[arg(long)]
+        asked: bool,
         #[arg(long)]
         model: Option<String>,
     },
@@ -280,7 +287,7 @@ fn main() -> Result<()> {
         )),
         Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
-        Commands::TestStt { wav, model } => run_test_stt(wav, model),
+        Commands::TestStt { wav, cold, asked, model } => run_test_stt(wav, cold, asked, model),
         Commands::TestReflex { goal, partial } => rt.block_on(run_test_reflex(goal, partial)),
         Commands::TestOnejev { goal, install, vision } => {
             rt.block_on(run_test_onejev(goal, install, vision))
@@ -928,109 +935,45 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Result<()> {
+fn run_test_stt(wavs: Vec<String>, cold: bool, asked: bool, model_override: Option<String>) -> Result<()> {
     let mut cfg = AppConfig::load();
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
     }
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
-    let mut eng = SpeechBackend::load_for_voice(&cfg.voice)?;
+    let mut eng = if cold { SpeechBackend::load_again(&cfg.voice)? } else { SpeechBackend::load_for_voice(&cfg.voice)? };
     println!(
         "Loaded {} in {}ms.",
         eng.label(),
         started.elapsed().as_millis()
     );
 
-    if let Some(path) = wav_path {
-        let (samples_16k, orig_rate, channels) = load_pcm16_wav_resampled(&path)?;
-        println!(
-            "Streaming WAV '{}' ({}Hz {}ch -> {} samples @ 16kHz, {:.2}s) in 32ms (512-sample) chunks...",
-            path,
-            orig_rate,
-            channels,
-            samples_16k.len(),
-            samples_16k.len() as f32 / 16000.0
-        );
-        let mut steerer = buadive_voice::IncrementalWordSteerer::new(cfg.voice.steer_word_stride);
-        let mut vad = buadive_voice::VadEngine::load_or_fallback(
-            Path::new(&cfg.voice.vad_model_path),
-            cfg.voice.vad_silence_ms,
-            32,
-        );
-        println!("VAD engine: {}", vad.label());
-        let mut stream_started = false;
-        let mut pre_speech: std::collections::VecDeque<Vec<f32>> = std::collections::VecDeque::new();
-        let t0 = std::time::Instant::now();
-        let mut last = String::new();
-        for (idx, chunk) in samples_16k.chunks(512).enumerate() {
-            if chunk.len() < 512 {
-                break;
+    for path in &wavs {
+        let (mut sound, _, _) = load_pcm16_wav_resampled(path)?;
+        println!("{path} ({:.1}s)", sound.len() as f32 / 16_000.);
+        // The room goes on being quiet after the user stopped.
+        sound.resize(sound.len() + 3 * 16_000, 0.);
+        let hub = SteeringHub::new();
+        hub.set_awaiting_reply(asked);
+        let mut events = hub.subscribe();
+        let started = std::time::Instant::now();
+        let printer = std::thread::spawn(move || {
+            while let Ok(ev) = events.blocking_recv() {
+                println!(
+                    "  {:>5} ms  {} {:?} #{} rev {}: {:?}",
+                    started.elapsed().as_millis(),
+                    if ev.is_final { "FINAL  " } else { "partial" },
+                    ev.signal, ev.utterance.unwrap_or_default(), ev.revision, ev.text,
+                );
             }
-            let (voiced, _rms, prob, ended) = vad.process(chunk);
-            if !stream_started {
-                if voiced {
-                    println!("  [@{:>4}ms audio] Silero VAD onset (prob={:.3})", (idx + 1) * 32, prob);
-                    eng.begin_stream()?;
-                    stream_started = true;
-                    let mut lead = Vec::new();
-                    while let Some(f) = pre_speech.pop_front() {
-                        lead.extend_from_slice(&f);
-                    }
-                    if !lead.is_empty() {
-                        let _ = eng.feed_voiced(&lead, true);
-                    }
-                } else {
-                    if pre_speech.len() >= 12 {
-                        pre_speech.pop_front();
-                    }
-                    pre_speech.push_back(chunk.to_vec());
-                    continue;
-                }
-            }
-            let text = eng.feed_voiced(chunk, voiced)?;
-            if !text.is_empty() && text != last {
-                let audio_ms = (idx + 1) * 32;
-                println!("  [@{:>4}ms audio] partial: \"{}\"", audio_ms, text);
-                while let buadive_voice::SteerDecision::EmitPartial {
-                    full,
-                    delta,
-                    word_count,
-                    is_initial,
-                } = steerer.on_partial(&text, false)
-                {
-                    println!(
-                        "  >>> [3-WORD STEER {} | {} words]: full=\"{}\" | new=\"{}\"",
-                        if is_initial { "START" } else { "UPDATE" },
-                        word_count,
-                        full,
-                        delta
-                    );
-                }
-                last = text;
-            }
-            if ended {
-                println!("  [@{:>4}ms audio] Silero VAD end-of-speech!", (idx + 1) * 32);
-                break;
-            }
-        }
-        let final_txt = if stream_started {
-            eng.finalize()?
-        } else {
-            String::new()
-        };
-        let chosen = if final_txt.trim().is_empty() {
-            last
-        } else {
-            final_txt
-        };
-        let dec = steerer.on_final(&chosen);
-        println!(
-            "Finalized in {}ms wall-clock | FINAL: \"{}\" | STEER: {:?}",
-            t0.elapsed().as_millis(),
-            chosen,
-            dec
-        );
+        });
+        let result = buadive_voice::rehearse(&cfg.voice, &mut eng, &hub, sound);
+        drop(hub);
+        let _ = printer.join();
+        result?;
+    }
+    if !wavs.is_empty() {
         return Ok(());
     }
 

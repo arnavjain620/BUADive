@@ -26,6 +26,10 @@ app="/Applications/BUA Dive Personal.app/Contents/MacOS/buadive"
 "$app" test-stt --model "/path/to/your/cohere-model.gguf" --wav /path/to/command.wav
 ```
 
+The recording runs, without sound, through the same code as the microphone and at the same speed, so the times show when each request would reach the agent. Add `--cold` to speak while the model is still loading, or `--asked` to answer as if the app had asked a question. `--wav` can be repeated.
+
+With Parakeet, the pause that ends a request depends on the words: about 0.65 s after a complete sentence, 1 s during long dictation, and up to 1.6 s after a word such as "the" or "and". If the rest of an unfinished sentence comes a little later still, it is added to the same request. The pause setting scales these times. Turning the microphone off sends what was already said.
+
 ### Build and test from source
 
 ```sh

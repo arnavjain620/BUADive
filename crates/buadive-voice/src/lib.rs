@@ -17,9 +17,10 @@ pub mod silero;
 pub mod speaker;
 pub mod speech_out;
 pub mod steerer;
+mod turn;
 pub mod vad;
 
-pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
+pub use capture::{list_input_devices, probe_microphone, rehearse, VoiceEngine, VoiceUiState};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};
 #[cfg(target_os = "macos")]
 pub use echo::show_microphone_modes;

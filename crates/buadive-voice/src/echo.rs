@@ -33,7 +33,7 @@ pub(crate) struct QuietMic {
 
 impl QuietMic {
     pub(crate) fn new(microphone: &str) -> Result<Self> {
-        let (tx, audio) = mpsc::sync_channel(1024);
+        let (tx, audio) = mpsc::sync_channel(4096);
         let mut resampler = Resampler16k::new(RATE, 1);
         let unit = open(microphone, move |samples| {
             let samples = resampler.push_interleaved(samples);

@@ -3991,7 +3991,7 @@ impl AgentHarness {
                             steer_rx,
                             &input,
                             &self.hub,
-                            std::time::Duration::from_millis(1500),
+                            PENDING_SPEECH,
                         )
                         .await
                         {
@@ -4315,7 +4315,7 @@ impl AgentHarness {
                             steer_rx,
                             &input,
                             &self.hub,
-                            std::time::Duration::from_millis(1500),
+                            PENDING_SPEECH,
                         )
                         .await
                         {
@@ -5680,6 +5680,7 @@ impl AgentHarness {
             m.verification_state = verification_state;
         });
         self.traces.finish_run(&run_id, final_success, &final_summary);
+        self.hub.set_awaiting_reply(asks_something(&final_summary));
         {
             let mut st = self.live_status.write();
             st.running = false;
@@ -5958,6 +5959,10 @@ impl AgentHarness {
     }
 }
 
+/// The end of an utterance always arrives, unless its speech was dropped. A pause in the middle of a
+/// sentence can take a while, and answering half of it is worse than waiting.
+const PENDING_SPEECH: Duration = Duration::from_secs(6);
+
 enum PendingSpeechWake {
     Event(SteerEvent),
     Cancelled,
@@ -6063,6 +6068,12 @@ fn apply_cumulative_voice_update(
         next.word_count = wc;
         *input = next;
     }
+}
+
+/// Whether an answer ends by asking the user something, as in "Which one? I can close A or B."
+fn asks_something(answer: &str) -> bool {
+    answer.lines().rev().find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.split_whitespace().any(|word| word.trim_end_matches(['"', '”', '*', ')', '_']).ends_with('?')))
 }
 
 fn is_explicit_correction(text: &str) -> bool {
@@ -7181,6 +7192,25 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_answer_that_asks_something_waits_for_a_reply() {
+        for text in ["Done. Close those too?", "Which one did you mean? I can close Docs or Mail.", "I found two.\n\n**Delete both?**"] {
+            assert!(asks_something(text), "{text}");
+        }
+        for text in ["Closed the tabs.", "You asked \"why?\" earlier.\nHere is the answer.", "Opened https://example.com/?q=a.", ""] {
+            assert!(!asks_something(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_sentence_replaces_its_first_half() {
+        let mut input = SteerEvent::voice_final("Move the file to the", 5).in_session(1).in_utterance(2).with_revision(3);
+        let mut prefix = String::new();
+        let whole = SteerEvent::voice_final("Move the file to the Archive folder.", 7).in_session(1).in_utterance(2).with_revision(4);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &whole);
+        assert_eq!(input.text, "Move the file to the Archive folder.");
+    }
+
     #[test]
     fn readiness_and_status_are_distinct() {
         assert!(super::ready_reply(r#"{"done":"READY"}"#));

@@ -658,13 +658,7 @@ fn tick_notch_animation(hwnd: Window) {
             detailed_output_fresh
         };
         let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
-        #[cfg(target_os = "linux")]
-        let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-        #[cfg(not(target_os = "linux"))]
-        let speaking = listening
-            && (!voice.partial_transcript.trim().is_empty()
-                || voice.rms_level > 0.014
-                || st.wave.iter().any(|&v| v > 0.18));
+        let speaking = listening && is_speaking(&voice);
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
         st.expanded = mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
@@ -758,6 +752,12 @@ fn resolve_speech_text(
     }
 }
 
+/// A voice is heard, or the sentence isn't over yet. Sound that isn't a voice doesn't count.
+fn is_speaking(voice: &buadive_voice::VoiceUiState) -> bool {
+    voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        || cfg!(not(target_os = "linux")) && !voice.reloading && !voice.partial_transcript.trim().is_empty()
+}
+
 fn flash_strength(since_start: f32, since_last: f32) -> f32 {
     let t = (since_start / 0.18).min((1.95 - since_last) / 0.33).clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -805,13 +805,7 @@ fn render_and_present(hwnd: Window) {
         detailed_output_fresh
     };
     let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
-    #[cfg(target_os = "linux")]
-    let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-    #[cfg(not(target_os = "linux"))]
-    let speaking = listening
-        && (!voice.partial_transcript.trim().is_empty()
-            || voice.rms_level > 0.014
-            || st.wave.iter().any(|&v| v > 0.18));
+    let speaking = listening && is_speaking(&voice);
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
     let rows = NotchRows {
         speech: &speech,
@@ -1728,6 +1722,22 @@ fn action_flash_holds_through_a_burst_and_fades_out() {
     assert_eq!(flash_strength(0.5, 0.5), 1.);
     assert_eq!(flash_strength(4., 0.01), 1.);
     assert_eq!(flash_strength(4., 2.), 0.);
+}
+
+#[test]
+fn noise_alone_is_not_speaking() {
+    let mut voice = buadive_voice::VoiceUiState { listening: true, rms_level: 0.2, ..Default::default() };
+    assert!(!is_speaking(&voice));
+    voice.last_voice_frame = Some(Instant::now());
+    assert!(is_speaking(&voice));
+    voice.last_voice_frame = Instant::now().checked_sub(Duration::from_secs(1));
+    assert!(!is_speaking(&voice));
+    // A short pause in the middle of a sentence.
+    voice.partial_transcript = "open the".into();
+    assert_eq!(is_speaking(&voice), cfg!(not(target_os = "linux")));
+    // The user is done, and the speech model is catching up.
+    voice.reloading = true;
+    assert!(!is_speaking(&voice));
 }
 
 #[test]

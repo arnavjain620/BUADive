@@ -432,10 +432,15 @@ pub(crate) fn is_stale_revision(active: &SteerEvent, incoming: &SteerEvent) -> b
     if incoming.revision > 0 && active.revision > 0 && incoming.revision < active.revision {
         return true;
     }
-    if active.is_final && !incoming.is_final {
-        return true;
-    }
-    false
+    // The voice worker goes on with an utterance if the user finishes the sentence after a pause.
+    active.is_final && !incoming.is_final && incoming.revision <= active.revision
+}
+
+/// The user finished a sentence that a pause had cut off.
+fn finishes_sentence(active: &SteerEvent, ev: &SteerEvent) -> bool {
+    active.session.is_some() && active.session == ev.session
+        && active.utterance.is_some() && active.utterance == ev.utterance
+        && active.is_final && ev.revision > active.revision
 }
 
 /// True when a newly appended suffix changes the destination entity of the trailing prefix word
@@ -916,7 +921,9 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         next.word_count = next.text.split_whitespace().count();
         return Some(Change::Replace(next));
     }
-    if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
+    if (!active.is_final && active.session == ev.session && active.utterance == ev.utterance)
+        || finishes_sentence(active, ev)
+    {
         return None;
     }
     // A self-contained correction replaces the earlier request. A new
@@ -1045,6 +1052,20 @@ mod tests {
         SteerEvent::voice_final(s, s.split_whitespace().count())
             .in_session(8)
             .in_utterance(id)
+    }
+
+    #[test]
+    fn a_sentence_finished_after_a_pause_extends_the_same_request() {
+        let half = voice(1, "I want you to open the").with_revision(3);
+        let words = "I want you to open the calendar and";
+        let mut more = SteerEvent::voice_partial(words, "calendar and", 8).in_session(8).in_utterance(1);
+        // A late partial of the first half is still out of date.
+        assert!(is_stale_revision(&half, &more.clone().with_revision(2)));
+        more = more.with_revision(4);
+        assert!(!is_stale_revision(&half, &more));
+        assert!(route(&half, &more).is_none());
+        let whole = voice(1, "I want you to open the calendar and show Friday.").with_revision(5);
+        assert!(!is_stale_revision(&half, &whole) && route(&half, &whole).is_none());
     }
 
     #[cfg(target_os = "linux")]

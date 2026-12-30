@@ -425,6 +425,7 @@ pub struct SteeringHub {
     intent_generation: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
+    awaiting_reply: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     #[cfg(target_os = "linux")]
     task_active: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
@@ -451,6 +452,7 @@ impl SteeringHub {
             intent_generation: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            awaiting_reply: Arc::default(),
             #[cfg(target_os = "linux")]
             task_active: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -523,6 +525,17 @@ impl SteeringHub {
     pub fn reset_for_run(&self) {
         self.cancel_flag.store(false, Ordering::SeqCst);
         self.paused_flag.store(false, Ordering::SeqCst);
+        *self.awaiting_reply.lock() = None;
+    }
+
+    /// Set when a task ends with a question, until the next one starts. Then "yes" is a request.
+    pub fn set_awaiting_reply(&self, awaiting: bool) {
+        *self.awaiting_reply.lock() = awaiting.then(std::time::Instant::now);
+    }
+
+    pub fn awaiting_reply(&self) -> bool {
+        // Much later, a "yes" is more likely meant for someone in the room.
+        self.awaiting_reply.lock().is_some_and(|asked| asked.elapsed().as_secs() < 180)
     }
 
     pub fn cancel_epoch(&self) -> u64 {
