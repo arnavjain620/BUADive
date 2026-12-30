@@ -979,6 +979,10 @@ impl ToolExecutor {
                     let action = match action_str.to_ascii_lowercase().as_str() {
                         "minimize" => WindowAction::Minimize,
                         "maximize" => WindowAction::Maximize,
+                        #[cfg(target_os = "macos")]
+                        "left" | "left half" | "left_half" => WindowAction::Left,
+                        #[cfg(target_os = "macos")]
+                        "right" | "right half" | "right_half" => WindowAction::Right,
                         "restore" => WindowAction::Restore,
                         "close" => WindowAction::Close,
                         _ => WindowAction::Focus,
@@ -1032,6 +1036,10 @@ impl ToolExecutor {
                     }
                     summary = format!("{} \"{}\"", action_str, short_label(&target.title, 20));
                     output = format!("Window action '{}' applied to \"{}\"", action_str, target.title);
+                    #[cfg(target_os = "macos")]
+                    if matches!(action, WindowAction::Left | WindowAction::Right) {
+                        output.push_str(crate::mac_controls::stage_manager_note().await);
+                    }
                     need_dom_refresh = true;
                     settle_ms = 24;
                 }

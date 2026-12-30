@@ -135,6 +135,20 @@ fn again<'a>(snap: &'a UiSnapshot, list: &UiNode) -> Option<&'a UiNode> {
         .min_by_key(|n| (n.center().0 - x).abs() + (n.center().1 - y).abs())
 }
 
+/// Said after putting a window on one half: with Stage Manager on, the other app's window leaves.
+#[cfg(target_os = "macos")]
+pub(crate) async fn stage_manager_note() -> &'static str {
+    let on = tokio::process::Command::new("/usr/bin/defaults")
+        .args(["read", "com.apple.WindowManager", "GloballyEnabled"])
+        .kill_on_drop(true)
+        .output()
+        .await;
+    match on {
+        Ok(out) if out.stdout.starts_with(b"1") => ". Stage Manager is on, so only one app's windows show at a time: both sizes are set, but the two are not visible together. Say so, and that dragging the other window in from the strip or turning Stage Manager off shows both",
+        _ => "",
+    }
+}
+
 /// AppleScript for a `set_volume` call. Muting and the level are separate, so changing one leaves
 /// the other alone.
 fn volume_script(args: &Value, now: i64, muted_now: bool) -> Result<String> {

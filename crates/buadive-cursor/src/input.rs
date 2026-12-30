@@ -248,6 +248,11 @@ pub enum WindowAction {
     Focus,
     Minimize,
     Maximize,
+    /// Half of the screen.
+    #[cfg(target_os = "macos")]
+    Left,
+    #[cfg(target_os = "macos")]
+    Right,
     Restore,
     Close,
 }

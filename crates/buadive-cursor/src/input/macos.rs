@@ -742,16 +742,20 @@ pub fn manage_window_hwnd(hwnd: isize, action: WindowAction) -> Result<()> {
             ax::perform(&button, "AXPress");
             return Ok(());
         }
-        WindowAction::Maximize => {
+        WindowAction::Maximize | WindowAction::Left | WindowAction::Right => {
             ax::set_flag(&window, "AXMinimized", false);
             // Fill the screen, not full-screen mode, which would move the window to its own Space.
             let rect = buadive_uia::window_info(hwnd).map(|w| w.rect).unwrap_or_default();
             let (x, y) = rect.center();
-            let (left, top, right, bottom) = crate::screenshot::usable_screen_at(x, y);
+            let (left, top, right, bottom) = part_of(crate::screenshot::usable_screen_at(x, y), action);
             let mut origin = point(left, top);
             let mut size = CGSize { width: (right - left) as f64, height: (bottom - top) as f64 };
-            set_geometry(&window, "AXPosition", AXValueType::CGPoint, NonNull::from(&mut origin).cast());
-            set_geometry(&window, "AXSize", AXValueType::CGSize, NonNull::from(&mut size).cast());
+            // A wide window can't move to the right half before it is made narrower, and one near
+            // the edge can't grow before it is moved.
+            for _ in 0..2 {
+                set_geometry(&window, "AXPosition", AXValueType::CGPoint, NonNull::from(&mut origin).cast());
+                set_geometry(&window, "AXSize", AXValueType::CGSize, NonNull::from(&mut size).cast());
+            }
         }
         WindowAction::Restore | WindowAction::Focus => {
             if ax::flag(&window, "AXMinimized") == Some(true) {
@@ -774,6 +778,16 @@ pub fn manage_window_hwnd(hwnd: isize, action: WindowAction) -> Result<()> {
 
 use objc2_application_services::{AXUIElement, AXValue, AXValueType};
 
+/// The left or right half of a screen, or all of it.
+fn part_of((left, top, right, bottom): (i32, i32, i32, i32), action: WindowAction) -> (i32, i32, i32, i32) {
+    let middle = left + (right - left) / 2;
+    match action {
+        WindowAction::Left => (left, top, middle, bottom),
+        WindowAction::Right => (middle, top, right, bottom),
+        _ => (left, top, right, bottom),
+    }
+}
+
 fn set_geometry(window: &AXUIElement, name: &str, kind: AXValueType, value: NonNull<std::ffi::c_void>) {
     if let Some(value) = unsafe { AXValue::new(kind, value) } {
         ax::set(window, name, &value);
@@ -783,6 +797,14 @@ fn set_geometry(window: &AXUIElement, name: &str, kind: AXValueType, value: NonN
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halves_of_the_screen_meet_in_the_middle() {
+        let screen = (0, 34, 1711, 1000);
+        assert_eq!(part_of(screen, WindowAction::Left), (0, 34, 855, 1000));
+        assert_eq!(part_of(screen, WindowAction::Right), (855, 34, 1711, 1000));
+        assert_eq!(part_of(screen, WindowAction::Maximize), screen);
+    }
 
     #[test]
     fn parses_mac_shortcuts() {

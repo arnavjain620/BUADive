@@ -64,7 +64,14 @@ pub(crate) fn display_with_id_at(x: i32, y: i32) -> Option<(u32, Bounds)> {
 /// The display area left over by the menu bar and Dock.
 pub(crate) fn usable_screen_at(x: i32, y: i32) -> Bounds {
     use objc2::MainThreadMarker;
-    let full = display_at(x, y).unwrap_or((0, 0, 1440, 900));
+    // Stage Manager parks background windows off the screen.
+    let main = CGDisplayBounds(CGMainDisplayID());
+    let full = display_at(x, y).unwrap_or((
+        main.origin.x as i32,
+        main.origin.y as i32,
+        (main.origin.x + main.size.width) as i32,
+        (main.origin.y + main.size.height) as i32,
+    ));
     let main_height = CGDisplayBounds(CGMainDisplayID()).size.height;
     // Only reads geometry. Waiting for the main thread here could deadlock a blocked caller.
     let mtm = unsafe { MainThreadMarker::new_unchecked() };

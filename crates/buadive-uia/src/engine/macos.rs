@@ -83,6 +83,14 @@ fn on_screen() -> Vec<ScreenWindow> {
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
     )
+    .into_iter()
+    .filter(|w| !is_stage_manager(&w.owner))
+    .collect()
+}
+
+/// Stage Manager keeps windows of its own above the apps, even while its strip is hidden.
+fn is_stage_manager(owner: &str) -> bool {
+    owner == "WindowManager"
 }
 
 fn find_window(id: isize) -> Option<ScreenWindow> {
@@ -102,10 +110,24 @@ pub fn foreground_window() -> Option<WindowInfo> {
     foreground().map(|(w, _)| w.info(true))
 }
 
+/// macOS often doesn't say which app has the keyboard while Chrome does. Window order can't tell:
+/// Stage Manager keeps small copies of background windows above the front one.
+fn front_pid(windows: &[ScreenWindow]) -> Option<i32> {
+    ax::focused_app_pid().or_else(|| {
+        let mut pids: Vec<i32> = Vec::new();
+        for w in windows.iter().filter(|w| w.layer == 0) {
+            if !pids.contains(&w.pid) {
+                pids.push(w.pid);
+            }
+        }
+        let front = pids.iter().copied().take(12).find(|pid| ax::flag(&ax::app(*pid), "AXFrontmost") == Some(true));
+        front.or(pids.first().copied())
+    })
+}
+
 fn foreground() -> Option<(ScreenWindow, Option<Element>)> {
     let mut windows: Vec<_> = on_screen().into_iter().filter(|w| is_app_layer(w.layer)).collect();
-    let pid = ax::focused_app_pid()
-        .or_else(|| windows.iter().find(|w| w.layer == 0).map(|w| w.pid))?;
+    let pid = front_pid(&windows)?;
     let app = ax::app(pid);
     let focused = ax::element(&app, "AXFocusedWindow").or_else(|| ax::element(&app, "AXMainWindow"));
     let id = focused.as_deref().and_then(ax::window_id);
@@ -1013,6 +1035,12 @@ mod tests {
         assert_eq!(folder_of(&files(&["/a/School/x.txt", "/a/School/Old/y.txt"]), "School").as_deref(), Some("/a/School"));
         assert_eq!(folder_of(&files(&["/a/School/Old/y.txt", "/a/School/x.txt"]), "Search").as_deref(), Some("/a/School"));
         assert_eq!(folder_of(&[], "Empty"), None);
+    }
+
+    #[test]
+    fn stage_manager_is_never_the_front_app() {
+        assert!(is_stage_manager("WindowManager"));
+        assert!(!is_stage_manager("Google Chrome"));
     }
 
     #[test]
