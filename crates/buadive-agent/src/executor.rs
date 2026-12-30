@@ -78,6 +78,17 @@ pub(crate) struct ShotTransform {
 }
 
 impl ShotTransform {
+    pub fn of(shot: &buadive_cursor::ScreenshotResult) -> Self {
+        Self {
+            orig_left: shot.orig_left,
+            orig_top: shot.orig_top,
+            orig_width: shot.orig_width as i32,
+            orig_height: shot.orig_height as i32,
+            img_width: shot.img_width as i32,
+            img_height: shot.img_height as i32,
+        }
+    }
+
     pub fn to_screen_point(self, ix: f64, iy: f64) -> (i32, i32) {
         let iw = self.img_width.max(1) as f64;
         let ih = self.img_height.max(1) as f64;
@@ -2312,7 +2323,8 @@ impl ToolExecutor {
                     ms => output.push_str(&format!(" for {}s.", (ms + 500) / 1000)),
                 }
                 if !missed.is_empty() {
-                    output.push_str(&format!(" NOT drawn: {}.", missed.join("; ")));
+                    // An error, so that an answer written in advance doesn't claim every mark.
+                    return Err(anyhow!("{output} NOT drawn: {}. Draw only the missing ones, with \"append\":true.", missed.join("; ")));
                 }
             }
 

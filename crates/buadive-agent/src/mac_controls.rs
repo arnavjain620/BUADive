@@ -208,7 +208,15 @@ pub(crate) async fn set_volume(args: &Value) -> Result<String> {
     };
     script(volume_script(args, now, muted_now)?).await?;
     let (level, muted) = volume().await?;
-    Ok(format!("The volume is {}%{}", level.unwrap_or_default(), if muted { " and the sound is muted" } else { "" }))
+    volume_report(args, now, level.unwrap_or_default(), muted)
+}
+
+/// A change that did nothing is an error, so that no answer written in advance reports it as done.
+fn volume_report(args: &Value, before: i64, level: i64, muted: bool) -> Result<String> {
+    if args["change"].as_i64().is_some_and(|by| by != 0) && before == level {
+        bail!("The volume was already {level}%, so it did not change. Say so in done.");
+    }
+    Ok(format!("The volume is {level}%{}", if muted { " and the sound is muted" } else { "" }))
 }
 
 /// Runs file work on its own thread. macOS holds the first look into Downloads, Documents or
@@ -467,6 +475,9 @@ mod tests {
         assert_ne!(front_tab(5, &tabs(3, 5)), Some(own.clone()), "the user opened a tab");
         assert_ne!(front_tab(6, &tabs(3, 4)), Some(own), "another window");
         assert_eq!(front_tab(5, &tabs(9, 4)), None);
+        assert!(volume_report(&json!({"change": -10}), 0, 0, false).is_err());
+        assert_eq!(volume_report(&json!({"change": -10}), 40, 30, true).unwrap(), "The volume is 30% and the sound is muted");
+        assert_eq!(volume_report(&json!({"level": 30}), 30, 30, false).unwrap(), "The volume is 30%");
         let here = UiSnapshot { path: Some(env!("CARGO_MANIFEST_DIR").into()), ..Default::default() };
         assert_eq!(in_open_folder("Cargo.toml", Some(&here)), concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
         for other in ["/etc/hosts", "~/x.txt", "Downloads", ""] {

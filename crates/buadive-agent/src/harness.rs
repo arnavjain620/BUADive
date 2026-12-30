@@ -2284,7 +2284,7 @@ impl AgentHarness {
                     c.hide();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                if let Some((img, w, h, enc_ms, note, detail)) =
+                if let Some((img, w, h, enc_ms, note, detail, seen)) =
                     capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                 {
                     let encoded = img.base64_data.len() as u64;
@@ -2305,6 +2305,7 @@ impl AgentHarness {
                     );
                     verification_frame = true;
                     auto_shot_note = format!("{}\n", note);
+                    *self.executor.last_shot.lock() = Some(seen);
                     pending_images.push(img);
                     self.set_status_text(format!(
                         "Step {} · Visual verify ({}/{})",
@@ -2382,6 +2383,8 @@ impl AgentHarness {
                         let cap_t0 = Instant::now();
                         if let Ok(shot) = buadive_cursor::capture_screenshot(res, scope, &[]) {
                             let enc_ms = cap_t0.elapsed().as_millis() as u64;
+                            // The model may answer with positions in this picture.
+                            *self.executor.last_shot.lock() = Some(crate::executor::ShotTransform::of(&shot));
                             if is_paint_draw {
                                 paper = shot.blank_paper();
                             }
@@ -4100,9 +4103,10 @@ impl AgentHarness {
                             c.hide();
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                        if let Some((img, w, h, enc_ms, note, detail)) =
+                        if let Some((img, w, h, enc_ms, note, detail, seen)) =
                             capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                         {
+                            *self.executor.last_shot.lock() = Some(seen);
                             let encoded = img.base64_data.len() as u64;
                             self.traces.record_image_telemetry(
                                 &run_id,
@@ -4787,10 +4791,11 @@ impl AgentHarness {
                                     c.hide();
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                                if let Some((img, w, h, enc_ms, note, detail)) = capture_visual_verify_frame(
+                                if let Some((img, w, h, enc_ms, note, detail, seen)) = capture_visual_verify_frame(
                                     verify_passes,
                                     MAX_VISUAL_VERIFY_PASSES,
                                 ) {
+                                    *self.executor.last_shot.lock() = Some(seen);
                                     let encoded = img.base64_data.len() as u64;
                                     self.traces.record_image_telemetry(
                                         &run_id,
@@ -6189,7 +6194,7 @@ fn is_visual_creation_batch(
 fn capture_visual_verify_frame(
     pass: usize,
     max_passes: usize,
-) -> Option<(ChatImage, u32, u32, u64, String, String)> {
+) -> Option<(ChatImage, u32, u32, u64, String, String, crate::executor::ShotTransform)> {
     let cap_t0 = Instant::now();
     let shot = buadive_cursor::capture_screenshot(
         buadive_cursor::ScreenResolution::P360.for_model(),
@@ -6235,6 +6240,7 @@ fn capture_visual_verify_frame(
         "Captured verify frame ({}x{}, {}KB) — pass {}/{}",
         shot.img_width, shot.img_height, kb, pass, max_passes
     );
+    let seen = crate::executor::ShotTransform::of(&shot);
     Some((
         ChatImage {
             mime_type: shot.mime_type,
@@ -6245,6 +6251,7 @@ fn capture_visual_verify_frame(
         enc_ms,
         note,
         detail,
+        seen,
     ))
 }
 

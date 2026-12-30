@@ -86,6 +86,9 @@ enum Commands {
         steer_delay_ms: u64,
         #[arg(long)]
         trace_out: Option<String>,
+        /// Stay until the marks drawn on screen are gone
+        #[arg(long)]
+        keep_marks: bool,
     },
     /// Inspect foreground window accessibility DOM + estimated token count
     UiaDump {
@@ -260,6 +263,7 @@ fn main() -> Result<()> {
             steer_after,
             steer_delay_ms,
             trace_out,
+            keep_marks,
         } => run_desktop_task(&rt, run_cli_task(
             goal,
             provider,
@@ -272,6 +276,7 @@ fn main() -> Result<()> {
             steer_after,
             steer_delay_ms,
             trace_out,
+            keep_marks,
         )),
         Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
@@ -772,6 +777,7 @@ async fn run_cli_task(
     steer_after: Option<String>,
     steer_delay_ms: u64,
     trace_out: Option<String>,
+    keep_marks: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load();
     if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
@@ -874,6 +880,9 @@ async fn run_cli_task(
     }
 
     providers.shutdown_all().await;
+    while keep_marks && buadive_cursor::annotations_showing() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     anyhow::ensure!(outcome.success, "{}", outcome.summary);
     Ok(())
 }

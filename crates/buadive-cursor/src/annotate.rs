@@ -173,7 +173,15 @@ pub fn show_fitted_annotations(items: Vec<AnnotationItem>, rough: Vec<usize>, du
     overlay_tx()?
         .send(AnnotateCmd::Show { items, rough, duration_ms, append })
         .map_err(|_| anyhow!("screen annotation overlay channel closed"))?;
+    SHOWING.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(count)
+}
+
+static SHOWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether marks are on the screen right now.
+pub fn annotations_showing() -> bool {
+    SHOWING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Immediately hides and clears all active on-screen annotations.
@@ -279,6 +287,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         opacity = if away { 0. } else if goal > opacity { (opacity + step).min(1.) } else { (opacity - step).max(goal) };
         if over && opacity == 0. {
             marks.clear();
+            SHOWING.store(false, std::sync::atomic::Ordering::Relaxed);
             expires_at = None;
         }
         if opacity == 0. {
